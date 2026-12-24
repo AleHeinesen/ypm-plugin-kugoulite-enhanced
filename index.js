@@ -2119,8 +2119,9 @@ export async function qualities({ id }) {
     if (!tid || found[tid]) continue;
     const info = g.info || {};
     const rawBr = Number(info.bitrate || g.bitrate || 0);
-    // 酷狗 privilege 接口的 bitrate 有时是 kbps（如 320），有时是 bps（如 320000）。
-    const bitRate = rawBr > 0 && rawBr < 10000 ? rawBr * 1000 : rawBr;
+    // 酷狗 privilege 接口的 bitrate 通常是 kbps（含 DSD256=11289 / DSD512=22579），
+    // 而音频 bps 至少 32000，所以用 32000 作为分界。
+    const bitRate = rawBr > 0 && rawBr < 32000 ? rawBr * 1000 : rawBr;
     const size = Number(info.filesize || g.filesize || 0);
     const format = String(info.extname || g.extname || '').toLowerCase();
     const needsVip = Number(g.privilege || 0) >= 10;

@@ -148,6 +148,7 @@ test('qualities() enables VIP tiers for VIP accounts (checkinCache.vip) and send
               relate_goods: [
                 { quality: 'flac', privilege: 10, info: { bitrate: 960, filesize: 31000000, extname: 'flac' } },
                 { quality: 'high', privilege: 10, info: { bitrate: 1920, filesize: 64000000, extname: 'flac' } },
+                { quality: 'super', privilege: 10, info: { bitrate: 11289, filesize: 280000000, extname: 'dff' } },
               ],
             }],
           }),
@@ -161,6 +162,8 @@ test('qualities() enables VIP tiers for VIP accounts (checkinCache.vip) and send
     assert.equal(sentVip, 1);
     assert.equal(byId.lossless.available, true);
     assert.equal(byId.hires.available, true);
+    assert.equal(byId.super.available, true);
+    assert.equal(byId.super.bitRate, 11289000);
   } finally {
     globalThis.fetch = realFetch;
   }
