@@ -973,6 +973,25 @@ const QUALITY_CHAIN = {
   standard: ['128'],
   high: ['320', '128'],
   lossless: ['flac', '320', '128'],
+  // 酷狗 /v5/url 的 quality 代码（不是显示名）：
+  // high=Hi-Res，super=DSD，viper_clear=蝰蛇超清，viper_tape=蝰蛇母带，
+  // viper_atmos=蝰蛇全景声，viper_hifi=蝰蛇 HiFi，dolby=杜比全景声，
+  // multitrack=多轨（人声 + 伴奏），另有一套「魔法音乐」变奏。
+  // 拿不到所选的更高档时按原逻辑继续往下降。
+  hires: ['high', 'flac', '320', '128'],
+  super: ['super', 'high', 'flac', '320', '128'],
+  viper_clear: ['viper_clear', 'high', 'flac', '320', '128'],
+  viper_tape: ['viper_tape', 'viper_clear', 'high', 'flac', '320', '128'],
+  viper_atmos: ['viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
+  viper_hifi: ['viper_hifi', 'viper_clear', 'high', 'flac', '320', '128'],
+  dolby: ['dolby', 'viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
+  multitrack: ['multitrack', 'viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
+  piano: ['piano', 'high', 'flac', '320', '128'],
+  acappella: ['acappella', 'high', 'flac', '320', '128'],
+  subwoofer: ['subwoofer', 'high', 'flac', '320', '128'],
+  ancient: ['ancient', 'high', 'flac', '320', '128'],
+  surnay: ['surnay', 'high', 'flac', '320', '128'],
+  dj: ['dj', 'high', 'flac', '320', '128'],
 };
 
 function qualityLabel(bitRate, ext) {
@@ -980,6 +999,19 @@ function qualityLabel(bitRate, ext) {
   if (bitRate >= 900000) return 'lossless';
   if (bitRate >= 256000) return 'high';
   return 'standard';
+}
+
+// 酷狗在账号没权益/歌曲没这档时，有时还是会回一个低档 URL（而不是报错），
+// 例如 super/viper_tape 会回 128/320 的 mp3。用格式/码率做个粗判，不像所选档就继续往下降。
+function qualityLooksValid(q, d) {
+  const ext = String((d && (d.extName || d.extname)) || '').toLowerCase();
+  const br = Number((d && (d.bitRate || d.bitrate)) || 0);
+  if (q === 'high') return ext === 'flac' && br >= 1000000;
+  if (q === 'viper_clear') return ext === 'flac' && br >= 2000000;
+  if (q === 'viper_tape' || q === 'viper_atmos' || q === 'viper_hifi' || q === 'super') return ext !== 'mp3';
+  if (q === 'dolby') return /^(mp4|m4a|mov|ogg)$/.test(ext);
+  if (q === 'acappella' || q === 'multitrack') return ext === 'mkv';
+  return true;
 }
 
 async function songUrl(hash, albumId, audioId, quality) {
@@ -1025,6 +1057,10 @@ async function songUrl(hash, albumId, audioId, quality) {
     const d = (r.json && (r.json.data || r.json)) || {};
     const errcode = Number(d.errcode !== undefined ? d.errcode : (r.json && r.json.errcode) || 0);
     const urls = allUrls(d);
+    if (urls.length && !qualityLooksValid(q, d)) {
+      lastError = T('酷狗没有提供这个音质，已经往下一档回退');
+      continue;
+    }
     let sawDenied = false;
     let sawNetErr = false;
     for (const u of urls) {
