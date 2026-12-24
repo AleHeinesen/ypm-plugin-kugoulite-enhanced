@@ -1172,59 +1172,26 @@ async function specialRecommend(page, pagesize) {
   }).filter((p) => p.id && p.name);
 }
 
-// 取流。quality 是应用给的 standard/high/lossless。
+// 取流。仅保留原始音频档位（标准 128k / 极高 320k / 无损 FLAC / Hi-Res 无损），
+// 过滤掉平台二次处理/音效修复档位及魔法音乐。
 const QUALITY_CHAIN = {
   standard: ['128'],
   high: ['320', '128'],
   lossless: ['flac', '320', '128'],
-  // 酷狗 /v5/url 的 quality 代码（不是显示名）：
-  // high=Hi-Res，super=DSD，viper_clear=蝰蛇超清，viper_tape=蝰蛇母带，
-  // viper_atmos=蝰蛇全景声，viper_hifi=蝰蛇 HiFi，dolby=杜比全景声，
-  // multitrack=多轨（人声 + 伴奏），另有一套「魔法音乐」变奏。
-  // 拿不到所选的更高档时按原逻辑继续往下降。
+  // 酷狗 /v5/url 的 quality 代码：high = Hi-Res，拿不到时按顺序往下回退。
   hires: ['high', 'flac', '320', '128'],
-  super: ['super', 'high', 'flac', '320', '128'],
-  viper_clear: ['viper_clear', 'high', 'flac', '320', '128'],
-  viper_tape: ['viper_tape', 'viper_clear', 'high', 'flac', '320', '128'],
-  viper_atmos: ['viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
-  viper_hifi: ['viper_hifi', 'viper_clear', 'high', 'flac', '320', '128'],
-  dolby: ['dolby', 'viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
-  multitrack: ['multitrack', 'viper_atmos', 'viper_clear', 'high', 'flac', '320', '128'],
-  piano: ['piano', 'high', 'flac', '320', '128'],
-  acappella: ['acappella', 'high', 'flac', '320', '128'],
-  subwoofer: ['subwoofer', 'high', 'flac', '320', '128'],
-  ancient: ['ancient', 'high', 'flac', '320', '128'],
-  surnay: ['surnay', 'high', 'flac', '320', '128'],
-  dj: ['dj', 'high', 'flac', '320', '128'],
 };
 
-const KUGOU_AUDIO_TIERS = [
-  'standard', 'high', 'lossless', 'hires', 'super',
-  'viper_clear', 'viper_tape', 'viper_atmos', 'viper_hifi', 'dolby', 'multitrack',
-];
-const KUGOU_MAGIC_TIERS = ['piano', 'acappella', 'subwoofer', 'ancient', 'surnay', 'dj'];
+const KUGOU_AUDIO_TIERS = ['standard', 'high', 'lossless', 'hires'];
 const KUGOU_CODE_TO_ID = {
   '128': 'standard',
   '320': 'high',
   flac: 'lossless',
   high: 'hires',
-  super: 'super',
-  viper_clear: 'viper_clear',
-  viper_tape: 'viper_tape',
-  viper_atmos: 'viper_atmos',
-  viper_hifi: 'viper_hifi',
-  dolby: 'dolby',
-  multitrack: 'multitrack',
-  piano: 'piano',
-  acappella: 'acappella',
-  subwoofer: 'subwoofer',
-  ancient: 'ancient',
-  surnay: 'surnay',
-  dj: 'dj',
 };
 
 function qualityLabel(bitRate, ext) {
-  if (/flac|ape|wav/i.test(ext || '')) return 'lossless';
+  if (/flac|ape|wav/i.test(ext || '')) return bitRate >= 1500000 ? 'hires' : 'lossless';
   if (bitRate >= 900000) return 'lossless';
   if (bitRate >= 256000) return 'high';
   return 'standard';
@@ -1240,11 +1207,13 @@ function kugouCodeToId(code, d) {
   return qualityLabel(br, ext);
 }
 
-// 从酷狗 relate_goods 单条识别它对应的插件音质 ID。
+// 从酷狗 relate_goods 单条识别它对应的插件音质 ID（忽略 Hi-Res 以上的修复/音效档与魔法音乐）。
 function tierIdFromGood(g) {
   if (!g || typeof g !== 'object') return '';
   const q = String(g.quality || '').toLowerCase();
-  if (q && Object.prototype.hasOwnProperty.call(KUGOU_CODE_TO_ID, q)) return KUGOU_CODE_TO_ID[q];
+  if (q) {
+    return Object.prototype.hasOwnProperty.call(KUGOU_CODE_TO_ID, q) ? KUGOU_CODE_TO_ID[q] : '';
+  }
   const level = Number(g.level || 0);
   if (level === 2) return 'standard';
   if (level === 4) return 'high';
@@ -1289,15 +1258,11 @@ async function fetchKugouPrivilege(hash, albumId) {
 }
 
 // 酷狗在账号没权益/歌曲没这档时，有时还是会回一个低档 URL（而不是报错），
-// 例如 super/viper_tape 会回 128/320 的 mp3。用格式/码率做个粗判，不像所选档就继续往下降。
+// 用格式/码率做个粗判，不像所选档就继续往下降。
 function qualityLooksValid(q, d) {
   const ext = String((d && (d.extName || d.extname)) || '').toLowerCase();
   const br = Number((d && (d.bitRate || d.bitrate)) || 0);
   if (q === 'high') return ext === 'flac' && br >= 1000000;
-  if (q === 'viper_clear') return ext === 'flac' && br >= 2000000;
-  if (q === 'viper_tape' || q === 'viper_atmos' || q === 'viper_hifi' || q === 'super') return ext !== 'mp3';
-  if (q === 'dolby') return /^(mp4|m4a|mov|ogg)$/.test(ext);
-  if (q === 'acappella' || q === 'multitrack') return ext === 'mkv';
   return true;
 }
 
@@ -2168,7 +2133,7 @@ function resolveRequestedQuality(quality) {
   if (q && Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, q)) return q;
   let v = '';
   try { v = String(host.setting('quality') || '').trim(); } catch (e) { v = ''; }
-  return Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, v) ? v : 'high';
+  return Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, v) ? v : 'hires';
 }
 
 export async function qualities({ id }) {
@@ -2181,7 +2146,7 @@ export async function qualities({ id }) {
       { id: 'high', description: T('网易云补源 · 320 kbps'), bitRate: 320000, format: 'mp3', available: true },
     ];
   }
-  const fallbackAll = () => [...KUGOU_AUDIO_TIERS, ...KUGOU_MAGIC_TIERS].map((tier) => ({ id: tier, available: true }));
+  const fallbackAll = () => KUGOU_AUDIO_TIERS.map((tier) => ({ id: tier, available: true }));
   let priv = null;
   try {
     priv = await fetchKugouPrivilege(t.hash, t.albumId);
@@ -2224,9 +2189,6 @@ export async function qualities({ id }) {
     } else {
       out.push({ id: tier, available: false, reason: T('此歌曲暂无') });
     }
-  }
-  for (const tier of KUGOU_MAGIC_TIERS) {
-    out.push({ id: tier, available: true });
   }
   return out;
 }

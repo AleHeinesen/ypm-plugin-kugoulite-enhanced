@@ -33,20 +33,18 @@ function setupHost(storageInit = {}, settings = {}) {
   };
 }
 
-test('plugin.json declares 17 valid grouped qualities without redundant settings.quality', () => {
+test('plugin.json declares only the 4 original audio qualities up to Hi-Res', () => {
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
-  assert.equal(m.qualities.length, 17);
-  assert.equal(m.qualities.filter((q) => q.default).map((q) => q.id).join(','), 'high');
+  assert.deepEqual(m.qualities.map((q) => q.id), ['standard', 'high', 'lossless', 'hires']);
+  assert.equal(m.qualities.filter((q) => q.default).map((q) => q.id).join(','), 'hires');
   assert.equal((m.settings || []).some((s) => s.key === 'quality'), false);
-  const groups = new Set(m.qualities.map((q) => q.group));
-  assert.deepEqual([...groups], ['音质', '魔法音乐']);
 });
 
-test('qualities() maps relate_goods privilege items and falls back on error', async () => {
+test('qualities() maps original relate_goods tiers, ignores Viper/DSD/magic, and falls back on error', async () => {
   setupHost();
   const realFetch = globalThis.fetch;
   try {
-    // Case 1: privilege response with 128, 320, flac, and VIP-gated hires
+    // Case 1: privilege response with original tiers plus processed tiers that must be excluded
     globalThis.fetch = async (url) => {
       if (String(url).includes('/v1/get_res_privilege')) {
         return {
@@ -59,6 +57,9 @@ test('qualities() maps relate_goods privilege items and falls back on error', as
                 { quality: '320', privilege: 0, info: { bitrate: 320, filesize: 8100000, extname: 'mp3' } },
                 { quality: 'flac', privilege: 0, info: { bitrate: 960, filesize: 31000000, extname: 'flac' } },
                 { quality: 'high', privilege: 10, info: { bitrate: 1920, filesize: 64000000, extname: 'flac' } },
+                { quality: 'viper_tape', privilege: 0, info: { bitrate: 2400, filesize: 90000000, extname: 'flac' } },
+                { quality: 'super', privilege: 0, info: { bitrate: 11289, filesize: 280000000, extname: 'dff' } },
+                { quality: 'piano', privilege: 0, info: { bitrate: 320, filesize: 8000000, extname: 'mp3' } },
               ],
             }],
           }),
@@ -69,6 +70,7 @@ test('qualities() maps relate_goods privilege items and falls back on error', as
 
     const mod = await import('../index.js');
     const list = await mod.qualities({ id: 'deadbeef000000000000000000000001:123:456:200' });
+    assert.deepEqual(list.map((x) => x.id), ['standard', 'high', 'lossless', 'hires']);
     const byId = Object.fromEntries(list.map((x) => [x.id, x]));
     assert.equal(byId.standard.bitRate, 128000);
     assert.equal(byId.standard.available, true);
@@ -77,13 +79,12 @@ test('qualities() maps relate_goods privilege items and falls back on error', as
     assert.equal(byId.lossless.format, 'flac');
     assert.equal(byId.hires.available, false);
     assert.equal(byId.hires.reason, 'VIP');
-    assert.equal(byId.dolby.available, false);
-    assert.equal(byId.piano.available, true);
+    assert.equal(byId.hires.size, 64000000);
 
-    // Case 2: network failure falls back to full static list
+    // Case 2: network failure falls back to the 4 original tiers
     globalThis.fetch = async () => { throw new Error('offline'); };
     const fb = await mod.qualities({ id: 'deadbeef000000000000000000000001:123:456:200' });
-    assert.equal(fb.length, 17);
+    assert.equal(fb.length, 4);
     assert.equal(fb.every((x) => x.available === true), true);
   } finally {
     globalThis.fetch = realFetch;
@@ -162,8 +163,7 @@ test('qualities() enables VIP tiers for VIP accounts (checkinCache.vip) and send
     assert.equal(sentVip, 1);
     assert.equal(byId.lossless.available, true);
     assert.equal(byId.hires.available, true);
-    assert.equal(byId.super.available, true);
-    assert.equal(byId.super.bitRate, 11289000);
+    assert.equal(byId.super, undefined);
   } finally {
     globalThis.fetch = realFetch;
   }

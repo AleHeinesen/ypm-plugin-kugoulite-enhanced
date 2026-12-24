@@ -17,23 +17,10 @@
     ]
   },
   "qualities": [
-    { "id": "standard", "label": "标准 128k", "shortLabel": "标准", "description": "128 kbps MP3", "group": "音质" },
-    { "id": "high", "label": "极高 320k", "shortLabel": "320k", "description": "320 kbps MP3", "group": "音质", "default": true },
-    { "id": "lossless", "label": "无损 FLAC", "shortLabel": "无损", "description": "16-bit FLAC", "group": "音质" },
-    { "id": "hires", "label": "Hi-Res 无损", "shortLabel": "Hi-Res", "description": "24-bit 高解析度无损", "group": "音质" },
-    { "id": "super", "label": "DSD", "shortLabel": "DSD", "description": "高采样母带级", "group": "音质" },
-    { "id": "viper_clear", "label": "蝰蛇超清", "shortLabel": "超清", "description": "CD 音质修复", "group": "音质" },
-    { "id": "viper_tape", "label": "蝰蛇母带", "shortLabel": "母带", "description": "蝰蛇全景母带", "group": "音质" },
-    { "id": "viper_atmos", "label": "蝰蛇全景声", "shortLabel": "全景声", "description": "空间全景音频", "group": "音质" },
-    { "id": "viper_hifi", "label": "蝰蛇 HiFi", "shortLabel": "HiFi", "description": "HiFi 现场音效", "group": "音质" },
-    { "id": "dolby", "label": "杜比全景声", "shortLabel": "杜比", "description": "Dolby Atmos", "group": "音质" },
-    { "id": "multitrack", "label": "多轨", "shortLabel": "多轨", "description": "人声 + 伴奏多轨", "group": "音质" },
-    { "id": "piano", "label": "钢琴", "shortLabel": "钢琴", "group": "魔法音乐" },
-    { "id": "acappella", "label": "人声/伴奏", "shortLabel": "人声", "group": "魔法音乐" },
-    { "id": "subwoofer", "label": "骨笛", "shortLabel": "骨笛", "group": "魔法音乐" },
-    { "id": "ancient", "label": "尤克里里", "shortLabel": "尤克里里", "group": "魔法音乐" },
-    { "id": "surnay", "label": "唢呐", "shortLabel": "唢呐", "group": "魔法音乐" },
-    { "id": "dj", "label": "DJ", "shortLabel": "DJ", "group": "魔法音乐" }
+    { "id": "standard", "label": "标准 128k", "shortLabel": "标准", "description": "128 kbps MP3" },
+    { "id": "high", "label": "极高 320k", "shortLabel": "320k", "description": "320 kbps MP3" },
+    { "id": "lossless", "label": "无损 FLAC", "shortLabel": "无损", "description": "16-bit FLAC" },
+    { "id": "hires", "label": "Hi-Res 无损", "shortLabel": "Hi-Res", "description": "24-bit 高解析度无损", "default": true }
   ],
   "settings": [
     {
