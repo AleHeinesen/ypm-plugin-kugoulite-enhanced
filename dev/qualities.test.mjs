@@ -463,3 +463,56 @@ test('played() respects reportPlayback setting toggle', async () => {
     globalThis.fetch = realFetch;
   }
 });
+
+test('search() keeps Privilege=5 no-copyright tracks marked unavailable and qualities() marks privilege=5 unavailable', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v2/search/song')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              total: 2,
+              lists: [
+                { SongName: '有版权歌', SingerName: '歌手A', FileHash: '11111111111111111111111111111111', Duration: 200, Privilege: 0 },
+                { SongName: '无版权歌', SingerName: '歌手B', FileHash: '22222222222222222222222222222222', Duration: 210, Privilege: 5 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v1/get_res_privilege')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              relate_goods: [
+                { quality: '128', privilege: 5, info: { bitrate: 128, filesize: 3200000, extname: 'mp3' } },
+              ],
+            }],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?nocopy=' + Date.now());
+    const res = await mod.search({ query: '歌', kind: 'tracks', offset: 0 });
+    assert.equal(res.tracks.length, 2);
+    assert.equal(res.tracks[0].unavailable, undefined);
+    assert.equal(res.tracks[1].name, '无版权歌');
+    assert.equal(res.tracks[1].unavailable, true);
+
+    const qs = await mod.qualities({ id: '22222222222222222222222222222222|0|0|210' });
+    const std = qs.find((x) => x.id === 'standard');
+    assert.equal(std.available, false);
+    assert.equal(std.reason, '暂无版权');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

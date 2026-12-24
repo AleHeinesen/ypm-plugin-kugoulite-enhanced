@@ -562,9 +562,10 @@ function toTrack(raw) {
     pick(raw, 'sizable_cover', 'Image', 'AlbumImage', 'img', 'cover') ||
     pick(trans, 'union_cover');
   const added = raw.collecttime ? new Date(Number(raw.collecttime) * 1000).toISOString() : '';
+  const priv = Number(pick(raw, 'Privilege', 'privilege') || 0);
   if (TRACK_META.size > 2000) TRACK_META.clear();
   TRACK_META.set(hash, name);
-  return {
+  const track = {
     id: trackId(hash, albumId, audioId, duration),
     name,
     artists,
@@ -573,6 +574,9 @@ function toTrack(raw) {
     url: 'https://www.kugou.com/song/#hash=' + hash + '&album_id=' + albumId,
     added,
   };
+  // 酷狗搜索/专辑接口中 Privilege === 5 表示无版权不可播放；保留显示以便加入歌单或换源播放。
+  if (priv === 5) track.unavailable = true;
+  return track;
 }
 
 function toTracks(list) {
@@ -1041,15 +1045,22 @@ async function neteaseStreamForId(id, quality) {
 }
 
 async function tracksFromListPage(gid, raw) {
-  if (!raw.some((s) => s && !s.hash && s.fileid)) return toTracks(raw);
-  const meta = await cloudListMeta(gid).catch(() => null);
-  if (!meta || !meta.size) return toTracks(raw);
-  const out = [];
-  for (const s of raw) {
-    const t = toTrack(s) || placeholderTrack(meta.get(Number(s.fileid)));
-    if (t) out.push(t);
+  let out;
+  if (!raw.some((s) => s && !s.hash && s.fileid)) {
+    out = toTracks(raw);
+  } else {
+    const meta = await cloudListMeta(gid).catch(() => null);
+    if (!meta || !meta.size) {
+      out = toTracks(raw);
+    } else {
+      out = [];
+      for (const s of raw) {
+        const t = toTrack(s) || placeholderTrack(meta.get(Number(s.fileid)));
+        if (t) out.push(t);
+      }
+    }
   }
-  await attachNeteaseFallbacks(out);
+  if (out.some((t) => t && t.unavailable)) await attachNeteaseFallbacks(out);
   return out;
 }
 
@@ -2220,17 +2231,19 @@ export async function qualities({ id }) {
     const bitRate = rawBr > 0 && rawBr < 32000 ? rawBr * 1000 : rawBr;
     const size = Number(info.filesize || g.filesize || 0);
     const format = String(info.extname || g.extname || '').toLowerCase();
-    const needsVip = Number(g.privilege || 0) >= 10;
+    const privCode = Number(g.privilege || 0);
+    const noCopyright = privCode === 5;
+    const needsVip = privCode >= 10;
     // 未登录或已确认非 VIP 时置灰禁用；已登录但尚未拉取 VIP 状态时保留可点并标注 VIP，交由 stream 实测。
     const knownNonVip = !loggedIn() || (checkinCache && checkinCache.at > 0 && !checkinCache.vip);
-    const locked = needsVip && knownNonVip;
+    const locked = noCopyright || (needsVip && knownNonVip);
     found[tid] = {
       id: tid,
       bitRate,
       size,
       format,
       available: !locked,
-      reason: needsVip && !isVip() ? 'VIP' : '',
+      reason: noCopyright ? T('暂无版权') : (needsVip && !isVip() ? 'VIP' : ''),
     };
   }
   if (!Object.keys(found).length) return fallbackAll();
