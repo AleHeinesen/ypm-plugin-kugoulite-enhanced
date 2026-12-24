@@ -2718,8 +2718,12 @@ export async function recent() {
   return toTracks(songs.map((s) => Object.assign({}, s.info || {})));
 }
 
+function reportPlaybackOn() {
+  try { return String(host.setting('reportPlayback')) === 'true'; } catch (e) { return true; }
+}
+
 export async function played({ id }) {
-  if (!loggedIn()) return;
+  if (!loggedIn() || !reportPlaybackOn()) return;
   const t = parseId(id);
   const a = auth();
   if (!t.audioId) return;

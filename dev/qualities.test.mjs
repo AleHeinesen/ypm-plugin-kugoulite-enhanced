@@ -435,3 +435,31 @@ test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou
     globalThis.fetch = realFetch;
   }
 });
+
+test('played() respects reportPlayback setting toggle', async () => {
+  const realFetch = globalThis.fetch;
+  const uploaded = [];
+  try {
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/playhistory/v1/upload_songs')) {
+        uploaded.push(JSON.parse(opts.body));
+        return { status: 200, text: async () => JSON.stringify({ status: 1 }) };
+      }
+      throw new Error('unexpected url: ' + url);
+    };
+
+    const mod = await import('../index.js?played=' + Date.now());
+    // Disabled ("" as saved by host when toggled off): must NOT upload.
+    setupHost({ token: 'tok', userid: '10001' }, { reportPlayback: '' });
+    await mod.played({ id: 'deadbeef000000000000000000000001|123|456|200' });
+    assert.equal(uploaded.length, 0);
+
+    // Enabled ("true"): uploads normally.
+    setupHost({ token: 'tok', userid: '10001' }, { reportPlayback: 'true' });
+    await mod.played({ id: 'deadbeef000000000000000000000001|123|456|200' });
+    assert.equal(uploaded.length, 1);
+    assert.equal(uploaded[0].songs[0].mxid, 456);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
