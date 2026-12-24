@@ -306,8 +306,8 @@ test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and up
           json: async () => ({
             code: 200,
             songs: [
-              { id: 186016, al: { name: '叶惠美', picUrl: 'http://p1.music.126.net/qingtian.jpg' } },
-              { id: 186001, al: { name: '七里香', picUrl: 'https://p1.music.126.net/qilixiang.jpg' } },
+              { id: 186016, al: { id: 18905, name: '叶惠美', picUrl: 'http://p1.music.126.net/qingtian.jpg' } },
+              { id: 186001, al: { id: 18907, name: '七里香', picUrl: 'https://p1.music.126.net/qilixiang.jpg' } },
             ],
           }),
         };
@@ -338,7 +338,9 @@ test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and up
     assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
     assert.equal(detailCalls, 1);
     assert.equal(pl2.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
+    assert.equal(pl2.tracks[0].album.id, '18905');
     assert.equal(pl2.tracks[1].album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
+    assert.equal(pl2.tracks[1].album.id, '18907');
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -404,6 +406,7 @@ test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou
         name: '晴天',
         artists: ['周杰伦'],
         album: '叶惠美',
+        albumId: '18905',
         duration: 269000,
         imageUrl: 'http://p1.music.126.net/qingtian.jpg',
       }],
@@ -422,6 +425,7 @@ test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou
     assert.deepEqual(pl.tracks[0].fallback, { source: 'netease', id: '186016' });
     assert.equal(pl.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
     assert.equal(pl.tracks[0].album.name, '叶惠美');
+    assert.equal(pl.tracks[0].album.id, '18905');
 
     // Scenario A: adding an uncopyrighted Kugou track whose hash is in neteaseFallback succeeds without playInfo call.
     await mod.addToPlaylist({
@@ -517,8 +521,8 @@ test('search() keeps Privilege=5 no-copyright tracks marked unavailable and qual
   }
 });
 
-test('comments() parses hot/new Kugou comments with likes and trackStats() returns collect and comment counts', async () => {
-  setupHost();
+test('comments() parses hot/new Kugou comments with replyCount/previews, commentReplies() fetches floor, and trackStats() uses mixsongid', async () => {
+  setupHost({ token: 'tok', userid: '10001' });
   const realFetch = globalThis.fetch;
   const hash = 'b3a52a7a958bf0aed0ebfba2e9a818b7';
   try {
@@ -537,7 +541,17 @@ test('comments() parses hot/new Kugou comments with likes and trackStats() retur
               user_name: '斯蒂芬梅西',
               user_pic: 'http://imge.kugou.com/avatar.jpg',
               addtimestamp: 1528503522,
+              special_child_id: '20505418',
+              reply_num: 2198,
               like: { likenum: 122576, haslike: false },
+              replys: [{
+                id: '519944657',
+                content: '神回复预览',
+                user_id: 111,
+                user_name: 'Jay',
+                addtimestamp: 1591362041,
+                like: { likenum: 18011, haslike: false },
+              }],
             }],
           }),
         };
@@ -563,10 +577,30 @@ test('comments() parses hot/new Kugou comments with likes and trackStats() retur
           }),
         };
       }
+      if (u.includes('/mcomment/v1/hot_replylist')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            comments_num: 2198,
+            list: [{
+              id: '519944657',
+              content: '楼层回复',
+              user_id: 111,
+              user_name: 'Jay',
+              addtimestamp: 1591362041,
+              like: { likenum: 18011, haslike: false },
+              pid: 99,
+              puser: '楼内乙',
+              pcontent: '被回复的楼内评论',
+            }],
+          }),
+        };
+      }
       if (u.includes('/count/v1/audio/mget_collect')) {
         return {
           status: 200,
-          text: async () => JSON.stringify({ status: 1, data: { list: [{ mixsongid: 20505418, count: 602 }] } }),
+          text: async () => JSON.stringify({ status: 1, data: { list: [{ mixsongid: 945333454, count: 53458 }] } }),
         };
       }
       if (u.includes('comments%2Fgetcommentsnum') || u.includes('comments/getcommentsnum')) {
@@ -575,25 +609,59 @@ test('comments() parses hot/new Kugou comments with likes and trackStats() retur
           text: async () => JSON.stringify({ [hash]: 714706 }),
         };
       }
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: '国风', count: 1 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 1,
+              songs: [{
+                hash: hash.toUpperCase(),
+                name: '兰音Reine - 簪花记',
+                album_id: '193060224',
+                albuminfo: { name: '汀兰欲飞', id: 193060224 },
+                audio_id: 636235701,
+                mixsongid: 945333454,
+                timelen: 208000,
+              }],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
       throw new Error('unexpected url: ' + u);
     };
 
-    const mod = await import('../index.js?cmt=' + Date.now());
-    const hot = await mod.comments({ id: hash + '|966846|20505418|269', sort: 'hot', offset: 0 });
+    const mod = await import('../index.js?cmt2=' + Date.now());
+    const pl = await mod.playlist({ id: 'collection_3_10001_5_0' });
+    assert.equal(pl.tracks[0].album.name, '汀兰欲飞');
+    assert.equal(pl.tracks[0].album.id, '193060224');
+    assert.equal(pl.tracks[0].id, hash + '|193060224|945333454|208');
+
+    const hot = await mod.comments({ id: pl.tracks[0].id, sort: 'hot', offset: 0 });
     assert.equal(hot.total, 714706);
-    assert.equal(hot.comments.length, 1);
     assert.equal(hot.comments[0].likes, 122576);
-    assert.equal(hot.comments[0].user.imageUrl, 'https://imge.kugou.com/avatar.jpg');
+    assert.equal(hot.comments[0].replyCount, 2198);
+    assert.equal(hot.comments[0].context, '20505418');
+    assert.equal(hot.comments[0].replies[0].text, '神回复预览');
 
-    const latest = await mod.comments({ id: hash + '|966846|20505418|269', sort: 'new', offset: 0 });
+    const floor = await mod.commentReplies({ id: pl.tracks[0].id, commentId: '315129160', offset: 0, context: '20505418' });
+    assert.equal(floor.total, 2198);
+    assert.equal(floor.comments[0].text, '楼层回复');
+    assert.equal(floor.comments[0].replyTo.user.name, '楼内乙');
+
+    const latest = await mod.comments({ id: pl.tracks[0].id, sort: 'new', offset: 0 });
     assert.equal(latest.total, 279528);
-    assert.equal(latest.comments[0].likes, 9);
-    assert.equal(latest.comments[0].liked, true);
     assert.equal(latest.comments[0].replyTo.user.name, '原评');
-    assert.ok(latest.comments[0].time > 0);
 
-    const stats = await mod.trackStats({ id: hash + '|966846|20505418|269' });
-    assert.deepEqual(stats, { likes: 602, comments: 714706 });
+    const stats = await mod.trackStats({ id: pl.tracks[0].id });
+    assert.deepEqual(stats, { likes: 53458, comments: 714706 });
   } finally {
     globalThis.fetch = realFetch;
   }

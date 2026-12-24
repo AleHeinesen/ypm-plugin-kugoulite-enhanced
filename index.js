@@ -518,7 +518,7 @@ function toTrack(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const info = raw.audio_info || {};
   const base = raw.base || {};
-  const albumInfo = raw.album_info || {};
+  const albumInfo = raw.album_info || raw.albuminfo || {};
   const trans = raw.trans_param || raw.TransParam || raw.transParam || {};
   const hash = String(
     pick(raw, 'hash', 'FileHash', 'filehash') ||
@@ -550,14 +550,15 @@ function toTrack(raw) {
     }
   }
   if (!name) return null;
-  const albumId = Number(pick(raw, 'album_id', 'AlbumID', 'albumid') || pick(base, 'album_id') || 0);
+  const albumId = Number(pick(raw, 'album_id', 'AlbumID', 'albumid') || pick(albumInfo, 'id', 'album_id') || pick(base, 'album_id') || 0);
+  // 优先取 mixsongid：酷狗收藏数（mget_collect）、评论、歌单写入与播放历史均以 mixsongid 为准。
   const audioId = Number(
-    pick(raw, 'album_audio_id', 'Audioid', 'audio_id', 'mixsongid', 'mixsong_id') ||
-    pick(base, 'album_audio_id', 'audio_id') ||
+    pick(raw, 'mixsongid', 'mixsong_id', 'album_audio_id', 'Audioid', 'audio_id') ||
+    pick(base, 'mixsongid', 'album_audio_id', 'audio_id') ||
     0,
   );
   const duration = trackDuration(raw, info);
-  const albumName = String(pick(raw, 'album_name', 'AlbumName', 'albumname') || pick(albumInfo, 'album_name') || '');
+  const albumName = String(pick(raw, 'album_name', 'AlbumName', 'albumname') || pick(albumInfo, 'album_name', 'name') || '');
   const albumCover = pick(albumInfo, 'cover', 'sizable_cover') ||
     pick(raw, 'sizable_cover', 'Image', 'AlbumImage', 'img', 'cover') ||
     pick(trans, 'union_cover');
@@ -936,7 +937,8 @@ async function neteaseSongDetails(ids) {
         const al = (s && (s.al || s.album)) || {};
         const pic = String(al.picUrl || al.blurPicUrl || '').trim().replace(/^http:\/\//i, 'https://');
         const album = String(al.name || '').trim();
-        details.set(id, { cover: /^https:\/\//i.test(pic) ? pic : '', album });
+        const albumId = al.id ? String(al.id) : '';
+        details.set(id, { cover: /^https:\/\//i.test(pic) ? pic : '', album, albumId });
       }
     } catch (e) {
       // 保留已成功批次，失败批次不写 coverMissAt，方便下次加载自动重试。
@@ -958,6 +960,9 @@ function markNeteaseFallback(t, hit) {
   }
   if (hit.album && t.album && !t.album.name) {
     t.album.name = hit.album;
+  }
+  if (hit.albumId && t.album && !t.album.id) {
+    t.album.id = String(hit.albumId);
   }
 }
 
@@ -987,7 +992,7 @@ async function attachNeteaseFallbacks(tracks) {
       continue;
     }
     const src = String(entry.source || 'netease').trim() || 'netease';
-    if (src === 'netease' && !entry.cover && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
+    if (src === 'netease' && (!entry.cover || !entry.albumId) && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
       needCover.push({ hash, id: entry.id });
     }
     markNeteaseFallback(t, entry);
@@ -1001,9 +1006,10 @@ async function attachNeteaseFallbacks(tracks) {
         const entry = map[item.hash];
         if (!entry || !entry.id) continue;
         const d = details.get(Number(item.id));
-        if (d && d.cover) {
-          entry.cover = d.cover;
+        if (d && (d.cover || d.albumId)) {
+          if (d.cover) entry.cover = d.cover;
           if (d.album) entry.album = d.album;
+          if (d.albumId) entry.albumId = d.albumId;
           delete entry.coverMissAt;
         } else {
           entry.coverMissAt = now;
@@ -2304,12 +2310,25 @@ function parseKugouTime(c) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function mapKugouComment(c) {
+function parseKugouLocation(c) {
+  if (!c || typeof c !== 'object') return '';
+  if (c.location) return String(c.location).trim();
+  if (typeof c.extdata === 'string' && c.extdata.startsWith('{')) {
+    try {
+      const ex = JSON.parse(c.extdata);
+      if (ex && ex.city) return String(ex.city).trim();
+    } catch (e) { /* 忽略 */ }
+  }
+  return '';
+}
+
+function mapKugouComment(c, defaultContext) {
   if (!c || typeof c !== 'object') return null;
   const text = String(c.content || '').trim();
   if (!text) return null;
   const likeObj = (c.like && typeof c.like === 'object') ? c.like : {};
   const likes = Number(likeObj.likenum !== undefined ? likeObj.likenum : likeObj.count) || 0;
+  const ctx = String(c.special_child_id || defaultContext || '').trim();
   const out = {
     id: String(c.id || ''),
     text,
@@ -2321,24 +2340,38 @@ function mapKugouComment(c) {
     time: parseKugouTime(c),
     likes: Math.max(0, likes),
     liked: Boolean(likeObj.haslike),
+    replyCount: Math.max(0, Number(c.reply_num || c.comments_num || 0) || 0),
+    location: parseKugouLocation(c),
+    context: ctx,
   };
   const pcontent = String(c.pcontent || '').trim();
-  if (pcontent) {
+  if (pcontent || c.puser) {
     out.replyTo = {
       id: String(c.pid || ''),
       user: { name: String(c.puser || '') },
       text: pcontent,
     };
   }
+  if (Array.isArray(c.replys) && c.replys.length) {
+    const subs = [];
+    for (const sub of c.replys) {
+      const m = mapKugouComment(sub, ctx);
+      if (m) subs.push(m);
+    }
+    if (subs.length) {
+      out.replies = subs;
+      if (out.replyCount < subs.length) out.replyCount = subs.length;
+    }
+  }
   return out;
 }
 
 export async function comments({ id, sort, offset }) {
   const t = parseId(id);
-  if (!t.hash) return { comments: [], total: 0, more: false };
+  if (!t.hash) return { comments: [], total: 0, more: false, sorts: ['hot', 'new'] };
   const off = Math.max(0, Math.floor(Number(offset || 0)));
   const page = Math.floor(off / COMMENT_PAGE_SIZE) + 1;
-  const hot = String(sort || 'hot') === 'hot';
+  const hot = String(sort || 'hot') !== 'new';
   const baseParams = 'code=' + KUGOU_COMMENT_CODE +
     '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' +
     '&extdata=' + encodeURIComponent(t.hash) +
@@ -2347,15 +2380,45 @@ export async function comments({ id, sort, offset }) {
     ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
     : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
   const j = await httpJson(url);
-  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false };
+  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false, sorts: ['hot', 'new'] };
+  const defaultCtx = String(j.childrenid || '');
   const raw = Array.isArray(j.list) ? j.list : [];
   const items = [];
   for (const c of raw) {
-    const mapped = mapKugouComment(c);
+    const mapped = mapKugouComment(c, defaultCtx);
     if (mapped) items.push(mapped);
   }
   const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
   const more = raw.length >= COMMENT_PAGE_SIZE && (total === 0 || off + raw.length < total);
+  return { comments: items, total, more, sorts: ['hot', 'new'] };
+}
+
+export async function commentReplies({ id, commentId, offset, context }) {
+  const t = parseId(id);
+  const tid = String(commentId || '').trim();
+  const childrenid = String(context || t.audioId || '').trim();
+  if (!tid || !childrenid) return { comments: [], total: 0, more: false };
+  const off = Math.max(0, Math.floor(Number(offset || 0)));
+  const page = Math.floor(off / COMMENT_PAGE_SIZE) + 1;
+  const params = {
+    code: KUGOU_COMMENT_CODE,
+    childrenid,
+    tid,
+    p: page,
+    pagesize: COMMENT_PAGE_SIZE,
+    need_show_image: 1,
+  };
+  if (t.audioId > 0) params.mixsongid = t.audioId;
+  const r = await api('/mcomment/v1/hot_replylist', { method: 'POST', params });
+  const j = (r && r.json) || {};
+  const raw = Array.isArray(j.list) ? j.list : [];
+  const items = [];
+  for (const c of raw) {
+    const mapped = mapKugouComment(c, childrenid);
+    if (mapped) items.push(mapped);
+  }
+  const total = Math.max(items.length, Number(j.comments_num || j.count || 0) || 0);
+  const more = raw.length >= COMMENT_PAGE_SIZE && off + raw.length < total;
   return { comments: items, total, more };
 }
 
@@ -2639,6 +2702,7 @@ export async function addToPlaylist({ id, trackIds, externalTracks }) {
         name: title,
         artist: artistStr,
         album: String(ext.album || '').trim(),
+        albumId: String(ext.albumId || '').trim(),
         cover: /^https?:\/\//i.test(cover) ? cover : '',
         duration: durMs,
         explicit: true,
