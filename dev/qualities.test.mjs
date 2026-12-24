@@ -516,3 +516,85 @@ test('search() keeps Privilege=5 no-copyright tracks marked unavailable and qual
     globalThis.fetch = realFetch;
   }
 });
+
+test('comments() parses hot/new Kugou comments with likes and trackStats() returns collect and comment counts', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  const hash = 'b3a52a7a958bf0aed0ebfba2e9a818b7';
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/r/v1/rank/topliked')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            combine_count: 714706,
+            list: [{
+              id: '315129160',
+              content: '虽然叫晴天，但整个故事都在下雨',
+              user_id: 766146941,
+              user_name: '斯蒂芬梅西',
+              user_pic: 'http://imge.kugou.com/avatar.jpg',
+              addtimestamp: 1528503522,
+              like: { likenum: 122576, haslike: false },
+            }],
+          }),
+        };
+      }
+      if (u.includes('commentsv2/getCommentWithLike')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            count: 279528,
+            list: [{
+              id: '1282718789',
+              content: '最新评论',
+              user_id: 2016113374,
+              user_name: '辛弃疾',
+              user_pic: 'http://imge.kugou.com/a2.jpg',
+              addtime: '2026-12-24 23:44:34',
+              like: { count: 9, haslike: true },
+              pid: 1,
+              puser: '原评',
+              pcontent: '原评论内容',
+            }],
+          }),
+        };
+      }
+      if (u.includes('/count/v1/audio/mget_collect')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ status: 1, data: { list: [{ mixsongid: 20505418, count: 602 }] } }),
+        };
+      }
+      if (u.includes('comments%2Fgetcommentsnum') || u.includes('comments/getcommentsnum')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ [hash]: 714706 }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?cmt=' + Date.now());
+    const hot = await mod.comments({ id: hash + '|966846|20505418|269', sort: 'hot', offset: 0 });
+    assert.equal(hot.total, 714706);
+    assert.equal(hot.comments.length, 1);
+    assert.equal(hot.comments[0].likes, 122576);
+    assert.equal(hot.comments[0].user.imageUrl, 'https://imge.kugou.com/avatar.jpg');
+
+    const latest = await mod.comments({ id: hash + '|966846|20505418|269', sort: 'new', offset: 0 });
+    assert.equal(latest.total, 279528);
+    assert.equal(latest.comments[0].likes, 9);
+    assert.equal(latest.comments[0].liked, true);
+    assert.equal(latest.comments[0].replyTo.user.name, '原评');
+    assert.ok(latest.comments[0].time > 0);
+
+    const stats = await mod.trackStats({ id: hash + '|966846|20505418|269' });
+    assert.deepEqual(stats, { likes: 602, comments: 714706 });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

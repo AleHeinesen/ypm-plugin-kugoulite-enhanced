@@ -2291,6 +2291,100 @@ export async function lyrics({ id }) {
   if (!lines.length) return { lrc: '', lines: [] };
   return { lrc: text, lines };
 }
+
+const KUGOU_COMMENT_CODE = 'fc4be23b4e972707f36b8a828a93ba8a';
+const COMMENT_PAGE_SIZE = 20;
+
+function parseKugouTime(c) {
+  const ts = Number(c && c.addtimestamp);
+  if (ts > 0) return ts > 1e12 ? ts : ts * 1000;
+  const s = String((c && c.addtime) || '').trim();
+  if (!s) return 0;
+  const parsed = Date.parse(s.replace(' ', 'T') + '+08:00');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function mapKugouComment(c) {
+  if (!c || typeof c !== 'object') return null;
+  const text = String(c.content || '').trim();
+  if (!text) return null;
+  const likeObj = (c.like && typeof c.like === 'object') ? c.like : {};
+  const likes = Number(likeObj.likenum !== undefined ? likeObj.likenum : likeObj.count) || 0;
+  const out = {
+    id: String(c.id || ''),
+    text,
+    user: {
+      id: String(c.user_id || ''),
+      name: String(c.user_name || ''),
+      imageUrl: img(c.user_pic, 240),
+    },
+    time: parseKugouTime(c),
+    likes: Math.max(0, likes),
+    liked: Boolean(likeObj.haslike),
+  };
+  const pcontent = String(c.pcontent || '').trim();
+  if (pcontent) {
+    out.replyTo = {
+      id: String(c.pid || ''),
+      user: { name: String(c.puser || '') },
+      text: pcontent,
+    };
+  }
+  return out;
+}
+
+export async function comments({ id, sort, offset }) {
+  const t = parseId(id);
+  if (!t.hash) return { comments: [], total: 0, more: false };
+  const off = Math.max(0, Math.floor(Number(offset || 0)));
+  const page = Math.floor(off / COMMENT_PAGE_SIZE) + 1;
+  const hot = String(sort || 'hot') === 'hot';
+  const baseParams = 'code=' + KUGOU_COMMENT_CODE +
+    '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' +
+    '&extdata=' + encodeURIComponent(t.hash) +
+    (t.audioId > 0 ? '&mixsongid=' + t.audioId : '');
+  const url = hot
+    ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
+    : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
+  const j = await httpJson(url);
+  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false };
+  const raw = Array.isArray(j.list) ? j.list : [];
+  const items = [];
+  for (const c of raw) {
+    const mapped = mapKugouComment(c);
+    if (mapped) items.push(mapped);
+  }
+  const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
+  const more = raw.length >= COMMENT_PAGE_SIZE && (total === 0 || off + raw.length < total);
+  return { comments: items, total, more };
+}
+
+export async function trackStats({ id }) {
+  const t = parseId(id);
+  if (!t.hash) return { likes: 0, comments: 0 };
+  const tasks = [
+    t.audioId > 0
+      ? api('/count/v1/audio/mget_collect', { params: { mixsongids: String(t.audioId) } }).catch(() => null)
+      : Promise.resolve(null),
+    api('/index.php', {
+      router: 'sum.comment.service.kugou.com',
+      params: { r: 'comments/getcommentsnum', code: KUGOU_COMMENT_CODE, hash: t.hash },
+    }).catch(() => null),
+  ];
+  const [collectRes, cmtRes] = await Promise.all(tasks);
+  let likes = 0;
+  const list = (collectRes && collectRes.json && collectRes.json.data && collectRes.json.data.list) || [];
+  if (Array.isArray(list) && list[0]) {
+    likes = Math.max(0, Number(list[0].count || 0) || 0);
+  }
+  let cmtCount = 0;
+  const cmtJson = cmtRes && cmtRes.json;
+  if (cmtJson && typeof cmtJson === 'object') {
+    const v = cmtJson[t.hash] !== undefined ? cmtJson[t.hash] : cmtJson[t.hash.toUpperCase()];
+    cmtCount = Math.max(0, Number(v || 0) || 0);
+  }
+  return { likes, comments: cmtCount };
+}
 // ── 写操作：云歌单那一族 ───────────────────────────────────
 // 这一族接口的参数要 RSA 加密（p）、请求体要 AES-CBC 加密，所以走 cloudCall。
 const CLOUD_ROUTER = 'cloudlist.service.kugou.com';
