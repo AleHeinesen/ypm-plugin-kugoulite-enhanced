@@ -774,6 +774,74 @@ async function listInfo(gid) {
   return one || {};
 }
 
+// 旧歌单接口对无版权/下架歌曲只给一条 { fileid, shield } 的占位记录（没有 hash、没有歌名）。
+// 云歌单新接口 /v4/get_list_all_file_v3 仍保留它们的歌名、歌手和时长。这里取回元数据，
+// 把占位条目按原顺序补回列表，并设置 Track.unavailable —— 宿主会显示成灰色、不能双击播放。
+const CLOUD_LIST_META_TTL = 5 * 60 * 1000;
+const cloudListMetaCache = new Map();
+
+async function cloudListMeta(gid) {
+  const key = String(gid || '');
+  const hit = cloudListMetaCache.get(key);
+  if (hit && Date.now() - hit.at < CLOUD_LIST_META_TTL) return hit.map;
+  const map = new Map();
+  const listid = listIdOf(key);
+  const a = auth();
+  if (listid && a.token) {
+    let filled = false;
+    for (const type of [0, 1]) {
+      for (let page = 1; page <= 20; page++) {
+        let r;
+        try {
+          r = await api('/v4/get_list_all_file_v3', {
+            method: 'POST',
+            router: CLOUD_ROUTER,
+            data: {
+              listid, userid: Number(a.userid) || 0, type, page, pagesize: TRACK_PAGE,
+              area_code: 1, allplatform: 1, show_cover: 1, token: a.token,
+            },
+          });
+        } catch (e) { break; }
+        const data = (r.json && r.json.data) || {};
+        const info = data.info || [];
+        if (!info.length) break;
+        filled = true;
+        for (const row of info) if (row && row.fileid) map.set(Number(row.fileid), row);
+        const total = Number(data.count || 0);
+        if (info.length < TRACK_PAGE || (total && map.size >= total)) break;
+      }
+      if (filled) break;
+    }
+  }
+  cloudListMetaCache.set(key, { at: Date.now(), map });
+  return map;
+}
+
+function placeholderTrack(row) {
+  if (!row) return null;
+  const copy = Object.assign({}, row);
+  // 云歌单接口的 name 是「歌手 - 歌名.mp3」这个原始文件名；去掉后缀后，toTrack 会拆出歌手。
+  copy.name = String(copy.name || '').replace(/\.[A-Za-z0-9]{2,5}$/, '');
+  if (copy.albuminfo) copy.album_info = copy.albuminfo;
+  if (copy.cover) copy.sizable_cover = copy.cover;
+  const t = toTrack(copy);
+  if (!t) return null;
+  t.unavailable = true;
+  return t;
+}
+
+async function tracksFromListPage(gid, raw) {
+  if (!raw.some((s) => s && !s.hash && s.fileid)) return toTracks(raw);
+  const meta = await cloudListMeta(gid).catch(() => null);
+  if (!meta || !meta.size) return toTracks(raw);
+  const out = [];
+  for (const s of raw) {
+    const t = toTrack(s) || placeholderTrack(meta.get(Number(s.fileid)));
+    if (t) out.push(t);
+  }
+  return out;
+}
+
 // 歌单里的歌：一页最多 300 首，begin_idx 是「已拿到的条数」。
 async function listTracks(gid, begin, pagesize) {
   // 这个接口不能带 x-router，带了网关就 404。
@@ -793,7 +861,9 @@ async function listTracks(gid, begin, pagesize) {
   const data = (r.json && r.json.data) || {};
   const raw = data.songs || [];
   // raw 里有已下架的占位条目，翻页要用原始条数推进，不能用转换后的条数。
-  return { songs: toTracks(raw), raw: raw.length, count: Number(data.count || 0) };
+  // 占位条目只有 fileid / shield，没有 hash 和歌名：旧接口 toTracks() 会把它们丢掉。
+  // 这里用云歌单接口补全元数据，再按原顺序插回，并标成 unavailable（宿主会灰显）。
+  return { songs: await tracksFromListPage(gid, raw), raw: raw.length, count: Number(data.count || 0) };
 }
 
 async function loadListTracks(gid, limit) {
@@ -1619,7 +1689,7 @@ async function likedAll() {
     const data = (r.json && r.json.data) || {};
     const songs = data.songs || [];
     count = Number(data.count || count);
-    tracks.push(...toTracks(songs));
+    tracks.push(...await tracksFromListPage(likedGid(), songs));
     begin += songs.length;
     if (!songs.length || (count && begin >= count)) break;
   }
@@ -1738,6 +1808,7 @@ export async function like({ id, on }) {
 
 async function findLikedFileId(hash) {
   const target = String(hash).toUpperCase();
+  let likedMeta = null;
   let begin = 0;
   for (let i = 0; i < 12; i++) {
     const r = await api('/pubsongs/v2/get_other_list_file_nofilt', {
@@ -1749,7 +1820,14 @@ async function findLikedFileId(hash) {
     const data = (r.json && r.json.data) || {};
     const songs = data.songs || [];
     for (const s of songs) {
-      if (String(s.hash || '').toUpperCase() === target) return Number(s.fileid || 0) || 0;
+      let h = String(s.hash || '').toUpperCase();
+      if (!h && s.fileid) {
+        // 无版权占位条目的真实 hash 要从云歌单接口的元数据里拿。
+        if (!likedMeta) likedMeta = await cloudListMeta(likedGid()).catch(() => null);
+        const m = likedMeta && likedMeta.get(Number(s.fileid));
+        h = String((m && m.hash) || '').toUpperCase();
+      }
+      if (h === target) return Number(s.fileid || 0) || 0;
     }
     begin += songs.length;
     if (!songs.length || (data.count && begin >= data.count)) break;
@@ -2037,10 +2115,14 @@ export async function removeFromPlaylist({ id, trackIds }) {
   const want = new Set((trackIds || []).map((tid) => parseId(tid).hash));
   if (!want.size) return;
   // 删歌要酷狗那边的 fileid，按 hash 在歌单里找。
+  // 无版权占位条目的 hash 来自云歌单接口（旧列表里是空的），要从 cloudListMeta 对照。
   const files = await listFilesByGid(String(id));
+  const meta = files.some((s) => !s.hash && s.fileid) ? await cloudListMeta(String(id)).catch(() => null) : null;
   const rows = [];
   for (const s of files) {
-    if (want.has(String(s.hash || '').toLowerCase())) rows.push({ fileid: Number(s.fileid || 0) });
+    const m = meta && meta.get(Number(s.fileid));
+    const hash = String(s.hash || (m && m.hash) || '').toLowerCase();
+    if (want.has(hash)) rows.push({ fileid: Number(s.fileid || 0) });
   }
   if (!rows.length) throw fail(T('歌单里没有这些歌'));
   const a = auth();
@@ -2057,7 +2139,8 @@ export async function movePlaylistTrack({ id, from, to }) {
   needLogin();
   const listid = listIdOf(id);
   if (!listid) throw fail(T('这个歌单不能排序'), 'unsupported');
-  const files = (await listFilesByGid(String(id))).filter((s) => s.hash);
+  // 列表里现在也显示占位条目，排序的下标必须和界面一致（不能再 filter 掉无 hash 的）。
+  const files = await listFilesByGid(String(id));
   if (!files.length) throw fail(T('歌单里还没有歌'));
   const a1 = Math.max(0, Math.min(files.length - 1, Number(from) || 0));
   const a2 = Math.max(0, Math.min(files.length - 1, Number(to) || 0));
