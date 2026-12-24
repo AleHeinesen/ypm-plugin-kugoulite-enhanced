@@ -908,9 +908,50 @@ async function neteaseMatchTrack(t) {
   return best;
 }
 
+async function neteaseSongDetails(ids) {
+  const uniq = [];
+  const seen = {};
+  for (const raw of ids || []) {
+    const id = Number(raw) || 0;
+    if (!id || seen[id]) continue;
+    seen[id] = 1;
+    uniq.push(id);
+  }
+  const details = new Map();
+  const attempted = new Set();
+  if (!uniq.length) return { details, attempted };
+  for (let i = 0; i < uniq.length; i += 50) {
+    const batch = uniq.slice(i, i + 50);
+    const c = JSON.stringify(batch.map((id) => ({ id })));
+    try {
+      const j = await neJson('https://music.163.com/api/v3/song/detail?c=' + encodeURIComponent(c));
+      for (const id of batch) attempted.add(id);
+      for (const s of (j && j.songs) || []) {
+        const id = Number(s && s.id) || 0;
+        if (!id) continue;
+        const al = (s && (s.al || s.album)) || {};
+        const pic = String(al.picUrl || al.blurPicUrl || '').trim().replace(/^http:\/\//i, 'https://');
+        const album = String(al.name || '').trim();
+        details.set(id, { cover: /^https:\/\//i.test(pic) ? pic : '', album });
+      }
+    } catch (e) {
+      // 保留已成功批次，失败批次不写 coverMissAt，方便下次加载自动重试。
+    }
+  }
+  return { details, attempted };
+}
+
 function markNeteaseFallback(t, hit) {
   delete t.unavailable;
   t.url = 'https://music.163.com/song?id=' + hit.id;
+  t.fallback = { source: 'netease', id: String(hit.id) };
+  if (hit.cover) {
+    if (!t.album || typeof t.album !== 'object') t.album = { id: '', name: '', imageUrl: '' };
+    t.album.imageUrl = hit.cover;
+  }
+  if (hit.album && t.album && !t.album.name) {
+    t.album.name = hit.album;
+  }
 }
 
 async function attachNeteaseFallbacks(tracks) {
@@ -918,17 +959,54 @@ async function attachNeteaseFallbacks(tracks) {
   const todo = tracks.filter((t) => t && t.unavailable && parseId(t.id).hash);
   if (!todo.length) return;
   const map = neteaseFallbackMap();
+  const needCover = [];
+  let dirty = false;
   for (const t of todo) {
     const hash = parseId(t.id).hash.toLowerCase();
-    const old = map[hash];
-    if (old && old.id) { markNeteaseFallback(t, old); continue; }
-    if (old && old.missAt && Date.now() - old.missAt < NETEASE_MISS_TTL) continue;
-    const hit = await neteaseMatchTrack(t).catch(() => null);
-    if (!hit) { map[hash] = { missAt: Date.now() }; continue; }
-    map[hash] = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: Date.now() };
-    markNeteaseFallback(t, map[hash]);
+    let entry = map[hash];
+    if (!entry || !entry.id) {
+      if (entry && entry.missAt && Date.now() - entry.missAt < NETEASE_MISS_TTL) continue;
+      const hit = await neteaseMatchTrack(t).catch(() => null);
+      if (!hit) {
+        map[hash] = { missAt: Date.now() };
+        dirty = true;
+        continue;
+      }
+      entry = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: Date.now() };
+      map[hash] = entry;
+      dirty = true;
+    }
+    if (!entry.cover && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
+      needCover.push({ hash, id: entry.id });
+    }
+    markNeteaseFallback(t, entry);
   }
-  save(NETEASE_FALLBACK_KEY, map);
+  if (needCover.length) {
+    const { details, attempted } = await neteaseSongDetails(needCover.map((x) => x.id));
+    if (attempted.size) {
+      const now = Date.now();
+      for (const item of needCover) {
+        if (!attempted.has(Number(item.id))) continue;
+        const entry = map[item.hash];
+        if (!entry || !entry.id) continue;
+        const d = details.get(Number(item.id));
+        if (d && d.cover) {
+          entry.cover = d.cover;
+          if (d.album) entry.album = d.album;
+          delete entry.coverMissAt;
+        } else {
+          entry.coverMissAt = now;
+        }
+        dirty = true;
+      }
+      for (const t of todo) {
+        const hash = parseId(t.id).hash.toLowerCase();
+        const entry = map[hash];
+        if (entry && entry.id) markNeteaseFallback(t, entry);
+      }
+    }
+  }
+  if (dirty) save(NETEASE_FALLBACK_KEY, map);
 }
 
 async function neteaseStreamForId(id, quality) {

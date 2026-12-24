@@ -202,3 +202,110 @@ test('road-2 tracker fallback infers actual quality from bitrate/ext instead of 
     globalThis.fetch = realFetch;
   }
 });
+
+test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and upgrades legacy cache entries', async () => {
+  const hashNew = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const hashOld = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const storage = {
+    token: 'tok',
+    userid: '10001',
+    neteaseFallback: {
+      // Legacy cached entry from before cover support (has id, no cover).
+      [hashOld]: { id: 186001, name: '七里香', artist: '周杰伦', duration: 299000, at: Date.now() },
+    },
+  };
+  setupHost(storage, { neteaseFallback: 'true' });
+  const realFetch = globalThis.fetch;
+  const searchQueries = [];
+  let detailCalls = 0;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ status: 1, data: [{ name: 'My List', count: 2 }] }),
+        };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: { count: 2, songs: [{ fileid: 101 }, { fileid: 102 }] },
+          }),
+        };
+      }
+      if (u.includes('/v4/get_list_all_file_v3')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 2,
+              info: [
+                { fileid: 101, hash: hashNew, name: '周杰伦 - 晴天.mp3', timelen: 269000 },
+                { fileid: 102, hash: hashOld, name: '周杰伦 - 七里香.mp3', timelen: 299000 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v4/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      if (u.includes('music.163.com/api/search/get/web')) {
+        searchQueries.push(new URL(u).searchParams.get('s'));
+        return {
+          status: 200,
+          json: async () => ({
+            result: {
+              songs: [{ id: 186016, name: '晴天', artists: [{ name: '周杰伦' }], duration: 269000 }],
+            },
+          }),
+        };
+      }
+      if (u.includes('music.163.com/api/v3/song/detail')) {
+        detailCalls++;
+        return {
+          status: 200,
+          json: async () => ({
+            code: 200,
+            songs: [
+              { id: 186016, al: { name: '叶惠美', picUrl: 'http://p1.music.126.net/qingtian.jpg' } },
+              { id: 186001, al: { name: '七里香', picUrl: 'https://p1.music.126.net/qilixiang.jpg' } },
+            ],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?nefb=' + Date.now());
+    const pl = await mod.playlist({ id: 'collection_3_10001_2_0' });
+    assert.equal(pl.tracks.length, 2);
+    // Only the uncached track should trigger search; both covers should be fetched in 1 detail batch.
+    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
+    assert.equal(detailCalls, 1);
+
+    const [t1, t2] = pl.tracks;
+    assert.equal(t1.unavailable, undefined);
+    assert.deepEqual(t1.fallback, { source: 'netease', id: '186016' });
+    assert.equal(t1.album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
+    assert.equal(t1.album.name, '叶惠美');
+
+    assert.equal(t2.unavailable, undefined);
+    assert.deepEqual(t2.fallback, { source: 'netease', id: '186001' });
+    assert.equal(t2.album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
+    assert.equal(t2.album.name, '七里香');
+
+    // Second load must reuse cached covers with zero extra NetEase requests.
+    const pl2 = await mod.playlist({ id: 'collection_3_10001_2_0' });
+    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
+    assert.equal(detailCalls, 1);
+    assert.equal(pl2.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
+    assert.equal(pl2.tracks[1].album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
