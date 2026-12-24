@@ -830,6 +830,128 @@ function placeholderTrack(row) {
   return t;
 }
 
+
+// ── 网易云补源 ─────────────────────────────────────────────
+// 酷狗歌单里的无版权/下架占位条目拿不到播放地址。这里按「歌名 + 歌手 + 时长」
+// 到网易云公开搜索里找高置信度匹配，匹配到就让宿主当作可播放，stream 改取网易云地址。
+// 匿名接口最多 320k；匹配只存 hash → {id,...}，换歌/重启后仍然有效。
+const NETEASE_FALLBACK_KEY = 'neteaseFallback';
+const NETEASE_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const NETEASE_MISS_TTL = 6 * 60 * 60 * 1000;
+
+function neNorm(s) {
+  let x = String(s || '').toLowerCase();
+  try { x = x.normalize('NFKC').toLowerCase(); } catch (e) { /* 老引擎没有 normalize */ }
+  return x
+    .replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）|【[^】]*】/g, '')
+    .replace(/[\s\-_.,，。·・、/\\'"“”‘’!?！？:：;；&+]+/g, '');
+}
+
+async function neJson(url) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': NETEASE_UA, Referer: 'https://music.163.com/' },
+  });
+  if (!res || res.status < 200 || res.status >= 300) throw new Error('netease http ' + (res && res.status));
+  return await res.json();
+}
+
+function neteaseFallbackOn() {
+  try { return String(host.setting('neteaseFallback')) === 'true'; } catch (e) { return true; }
+}
+
+function neteaseFallbackMap() {
+  const v = load(NETEASE_FALLBACK_KEY, {});
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+
+function neteaseFallbackForHash(hash) {
+  const h = String(hash || '').toLowerCase();
+  if (!h) return null;
+  const v = neteaseFallbackMap()[h];
+  return v && v.id ? v : null;
+}
+
+async function neteaseMatchTrack(t) {
+  const tn = neNorm(t.name);
+  if (!tn) return null;
+  const ta = (t.artists || []).map((a) => neNorm(a.name)).filter(Boolean);
+  if (!ta.length) return null;
+  const artistText = (t.artists || []).map((a) => a.name).filter(Boolean).join(' ');
+  const queries = [String(t.name || '').trim() + (artistText ? ' ' + artistText : '')];
+  const bare = String(t.name || '').trim();
+  if (bare && bare !== queries[0]) queries.push(bare);
+
+  const seen = {};
+  let best = null;
+  for (const q of queries) {
+    let songs = [];
+    try {
+      const j = await neJson('https://music.163.com/api/search/get/web?csrf_token=&s=' +
+        encodeURIComponent(q) + '&type=1&offset=0&limit=20');
+      songs = ((j && j.result) || {}).songs || [];
+    } catch (e) { songs = []; }
+    for (const c of songs) {
+      if (!c || !c.id) continue;
+      const key = String(c.id);
+      if (seen[key]) continue;
+      seen[key] = 1;
+      if (neNorm(c.name) !== tn) continue;
+      const ca = (c.artists || []).map((a) => neNorm(a.name)).filter(Boolean);
+      if (!ca.length || !ta.some((x) => ca.indexOf(x) >= 0)) continue;
+      const dd = Math.abs(Number(c.duration || 0) - Number(t.duration || 0));
+      if (t.duration && c.duration && dd > 3000) continue;
+      if (!best || dd < best.dd) {
+        best = { id: Number(c.id), name: String(c.name || ''), artist: ca.join(' / '), duration: Number(c.duration || 0), dd };
+      }
+    }
+  }
+  return best;
+}
+
+function markNeteaseFallback(t, hit) {
+  delete t.unavailable;
+  t.url = 'https://music.163.com/song?id=' + hit.id;
+}
+
+async function attachNeteaseFallbacks(tracks) {
+  if (!neteaseFallbackOn()) return;
+  const todo = tracks.filter((t) => t && t.unavailable && parseId(t.id).hash);
+  if (!todo.length) return;
+  const map = neteaseFallbackMap();
+  for (const t of todo) {
+    const hash = parseId(t.id).hash.toLowerCase();
+    const old = map[hash];
+    if (old && old.id) { markNeteaseFallback(t, old); continue; }
+    if (old && old.missAt && Date.now() - old.missAt < NETEASE_MISS_TTL) continue;
+    const hit = await neteaseMatchTrack(t).catch(() => null);
+    if (!hit) { map[hash] = { missAt: Date.now() }; continue; }
+    map[hash] = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: Date.now() };
+    markNeteaseFallback(t, map[hash]);
+  }
+  save(NETEASE_FALLBACK_KEY, map);
+}
+
+async function neteaseStreamForId(id) {
+  const neId = Number(id) || 0;
+  if (!neId) throw fail(T('没有可用的网易云歌曲'), 'unavailable');
+  const br = settingQuality() === 'standard' ? 128000 : 999000;
+  const j = await neJson('https://music.163.com/api/song/enhance/player/url?ids=' +
+    encodeURIComponent('[' + neId + ']') + '&br=' + br);
+  const x = ((j && j.data) || [])[0] || {};
+  if (!x.url) throw fail(T('网易云也拿不到这首歌的播放地址'), 'unavailable');
+  const out = {
+    url: String(x.url),
+    type: String(x.type || 'mp3'),
+    quality: String(x.level || ''),
+    bitRate: Number(x.br || 0),
+    size: Number(x.size || 0),
+    headers: { Referer: 'https://music.163.com/', 'User-Agent': NETEASE_UA },
+  };
+  const expi = Number(x.expi || 0);
+  if (expi > 60) out.expiresAt = Date.now() + (expi - 30) * 1000;
+  return out;
+}
+
 async function tracksFromListPage(gid, raw) {
   if (!raw.some((s) => s && !s.hash && s.fileid)) return toTracks(raw);
   const meta = await cloudListMeta(gid).catch(() => null);
@@ -839,6 +961,7 @@ async function tracksFromListPage(gid, raw) {
     const t = toTrack(s) || placeholderTrack(meta.get(Number(s.fileid)));
     if (t) out.push(t);
   }
+  await attachNeteaseFallbacks(out);
   return out;
 }
 
@@ -1885,6 +2008,8 @@ function settingQuality() {
 export async function stream({ id, quality }) {
   const t = parseId(id);
   if (!t.hash) throw fail(T('这首歌没有可播放的地址'), 'unavailable');
+  const ne = neteaseFallbackForHash(t.hash);
+  if (ne && neteaseFallbackOn()) return await neteaseStreamForId(ne.id);
   const q = settingQuality() || String(quality || 'high');
   return await songUrl(t.hash, t.albumId, t.audioId, q);
 }

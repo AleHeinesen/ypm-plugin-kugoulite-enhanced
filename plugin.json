@@ -10,7 +10,10 @@
   "playback": "stream",
   "permissions": {
     "network": [
-      "*.kugou.com"
+      "*.kugou.com",
+      "music.163.com",
+      "*.music.163.com",
+      "*.music.126.net"
     ]
   },
   "settings": [
@@ -45,6 +48,13 @@
       "key": "autoCheckin",
       "label": "自动签到",
       "help": "应用启动后自动领一次每日会员，之后每 15 分钟检查一次。",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "neteaseFallback",
+      "label": "网易云补源",
+      "help": "酷狗无版权/下架的占位歌曲，按歌名 + 歌手 + 时长到网易云搜索同一首；匹配成功就改播网易云（匿名接口最高 320k）。找不到就保持灰色。",
       "type": "boolean",
       "default": true
     }
