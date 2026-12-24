@@ -943,8 +943,11 @@ async function neteaseSongDetails(ids) {
 
 function markNeteaseFallback(t, hit) {
   delete t.unavailable;
-  t.url = 'https://music.163.com/song?id=' + hit.id;
-  t.fallback = { source: 'netease', id: String(hit.id) };
+  const src = String(hit.source || 'netease').trim() || 'netease';
+  if (src === 'netease') {
+    t.url = 'https://music.163.com/song?id=' + hit.id;
+  }
+  t.fallback = { source: src, id: String(hit.id) };
   if (hit.cover) {
     if (!t.album || typeof t.album !== 'object') t.album = { id: '', name: '', imageUrl: '' };
     t.album.imageUrl = hit.cover;
@@ -955,7 +958,7 @@ function markNeteaseFallback(t, hit) {
 }
 
 async function attachNeteaseFallbacks(tracks) {
-  if (!neteaseFallbackOn()) return;
+  const autoOn = neteaseFallbackOn();
   const todo = tracks.filter((t) => t && t.unavailable && parseId(t.id).hash);
   if (!todo.length) return;
   const map = neteaseFallbackMap();
@@ -965,6 +968,7 @@ async function attachNeteaseFallbacks(tracks) {
     const hash = parseId(t.id).hash.toLowerCase();
     let entry = map[hash];
     if (!entry || !entry.id) {
+      if (!autoOn) continue;
       if (entry && entry.missAt && Date.now() - entry.missAt < NETEASE_MISS_TTL) continue;
       const hit = await neteaseMatchTrack(t).catch(() => null);
       if (!hit) {
@@ -975,8 +979,11 @@ async function attachNeteaseFallbacks(tracks) {
       entry = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: Date.now() };
       map[hash] = entry;
       dirty = true;
+    } else if (!autoOn && !entry.explicit) {
+      continue;
     }
-    if (!entry.cover && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
+    const src = String(entry.source || 'netease').trim() || 'netease';
+    if (src === 'netease' && !entry.cover && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
       needCover.push({ hash, id: entry.id });
     }
     markNeteaseFallback(t, entry);
@@ -2059,10 +2066,17 @@ export async function isLiked({ ids }) {
 // 上次的队列、或者歌单走了磁盘缓存，这里就是空的。那就按 hash 问一次匿名
 // 的 playInfo 接口把名字补回来（它不需要登录，也不需要签名）。
 async function trackNameOf(hash) {
-  const cached = TRACK_META.get(hash);
+  const cached = TRACK_META.get(hash) || TRACK_META.get(String(hash || '').toLowerCase());
   if (cached) return cached;
   const h = String(hash || '').toUpperCase();
   if (!h) return '';
+  const ne = neteaseFallbackForHash(h);
+  if (ne && ne.name) {
+    const full = ne.artist ? String(ne.artist) + ' - ' + String(ne.name) : String(ne.name);
+    if (TRACK_META.size > 2000) TRACK_META.clear();
+    TRACK_META.set(String(hash).toLowerCase(), full);
+    return full;
+  }
   const d = await httpJson('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + h);
   let name = String((d && (d.songName || d.songname)) || '').trim();
   if (!name && d && d.fileName) {
@@ -2179,7 +2193,7 @@ export async function qualities({ id }) {
   const t = parseId(id);
   if (!t.hash) return [];
   const ne = neteaseFallbackForHash(t.hash);
-  if (ne && neteaseFallbackOn()) {
+  if (ne && (ne.explicit || neteaseFallbackOn()) && (!ne.source || ne.source === 'netease')) {
     return [
       { id: 'standard', description: T('网易云补源 · 128 kbps'), bitRate: 128000, format: 'mp3', available: true },
       { id: 'high', description: T('网易云补源 · 320 kbps'), bitRate: 320000, format: 'mp3', available: true },
@@ -2237,7 +2251,9 @@ export async function stream({ id, quality }) {
   if (!t.hash) throw fail(T('这首歌没有可播放的地址'), 'unavailable');
   const q = resolveRequestedQuality(quality);
   const ne = neteaseFallbackForHash(t.hash);
-  if (ne && neteaseFallbackOn()) return await neteaseStreamForId(ne.id, q);
+  if (ne && (ne.explicit || neteaseFallbackOn()) && (!ne.source || ne.source === 'netease')) {
+    return await neteaseStreamForId(ne.id, q);
+  }
   return await songUrl(t.hash, t.albumId, t.audioId, q);
 }
 
@@ -2365,6 +2381,7 @@ function resetListCaches() {
   myListsCache = { at: 0, totalVer: 0, lists: [] };
   likedCache = { hashes: null, at: 0 };
   likedAllCache = { tracks: null, at: 0, count: 0 };
+  cloudListMetaCache.clear();
 }
 
 function needLogin() {
@@ -2453,12 +2470,13 @@ export async function deletePlaylist({ id }) {
   resetListCaches();
 }
 
-export async function addToPlaylist({ id, trackIds }) {
+export async function addToPlaylist({ id, trackIds, externalTracks }) {
   needLogin();
   const listid = listIdOf(id);
   if (!listid) throw fail(T('这个歌单不能添加歌曲'), 'unsupported');
-  const ids = trackIds || [];
-  if (!ids.length) return;
+  const ids = Array.isArray(trackIds) ? trackIds : [];
+  const exts = Array.isArray(externalTracks) ? externalTracks : [];
+  if (!ids.length && !exts.length) return;
   const a = auth();
   // 和收藏一样，酷狗要求带曲名，空名字会被判成非法条目（error_code 20010）。
   const rows = [];
@@ -2467,7 +2485,7 @@ export async function addToPlaylist({ id, trackIds }) {
     const name = await trackNameOf(t.hash);
     if (!name) throw fail(T('这首歌唱不了，换一首试试'));
     rows.push({
-      number: i + 1,
+      number: rows.length + 1,
       name,
       hash: t.hash.toUpperCase(),
       size: 0,
@@ -2478,6 +2496,50 @@ export async function addToPlaylist({ id, trackIds }) {
       mixsongid: t.audioId,
     });
   }
+  const pendingFallbacks = [];
+  for (const ext of exts) {
+    if (!ext || typeof ext !== 'object') continue;
+    const src = String(ext.source || '').trim();
+    const extId = String(ext.id || '').trim();
+    const title = String(ext.name || '').trim();
+    if (!src || !extId || !title) continue;
+    const hash = md5(src + ':' + extId).toLowerCase();
+    const artists = Array.isArray(ext.artists)
+      ? ext.artists.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const artistStr = artists.join('、');
+    const fullName = artistStr ? artistStr + ' - ' + title : title;
+    const durMs = Math.max(0, Math.round(Number(ext.duration || 0)));
+    const size = Math.max(1024, Math.round((durMs / 1000) * 16000));
+    const cover = String(ext.imageUrl || '').trim().replace(/^http:\/\//i, 'https://');
+    rows.push({
+      number: rows.length + 1,
+      name: fullName + '.mp3',
+      hash: hash.toUpperCase(),
+      size,
+      sort: 0,
+      timelen: durMs,
+      bitrate: 128,
+      album_id: 0,
+      mixsongid: 0,
+    });
+    pendingFallbacks.push({
+      hash,
+      fullName,
+      entry: {
+        source: src,
+        id: src === 'netease' ? (Number(extId) || extId) : extId,
+        name: title,
+        artist: artistStr,
+        album: String(ext.album || '').trim(),
+        cover: /^https?:\/\//i.test(cover) ? cover : '',
+        duration: durMs,
+        explicit: true,
+        at: Date.now(),
+      },
+    });
+  }
+  if (!rows.length) return;
   const r = await api('/cloudlist.service/v6/add_song', {
     method: 'POST',
     params: { last_time: nowSec(), last_area: 'gztx', userid: meId(), token: a.token },
@@ -2493,6 +2555,15 @@ export async function addToPlaylist({ id, trackIds }) {
     },
   });
   if (!okRes(r)) throw fail(T('添加失败，请稍后再试'));
+  if (pendingFallbacks.length) {
+    const map = neteaseFallbackMap();
+    for (const item of pendingFallbacks) {
+      map[item.hash] = item.entry;
+      if (TRACK_META.size > 2000) TRACK_META.clear();
+      TRACK_META.set(item.hash, item.fullName);
+    }
+    save(NETEASE_FALLBACK_KEY, map);
+  }
   resetListCaches();
 }
 

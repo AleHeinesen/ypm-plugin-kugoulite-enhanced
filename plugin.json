@@ -8,6 +8,7 @@
   "minAppVersion": "3.0.0",
   "main": "index.js",
   "playback": "stream",
+  "acceptExternalTracks": true,
   "permissions": {
     "network": [
       "*.kugou.com",

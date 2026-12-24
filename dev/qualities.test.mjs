@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,7 @@ function setupHost(storageInit = {}, settings = {}) {
       remove: (k) => store.delete(k),
     },
     crypto: {
-      md5: () => '0123456789abcdef0123456789abcdef',
+      md5: (s) => crypto.createHash('md5').update(String(s)).digest('hex'),
     },
     log: () => {},
   };
@@ -338,6 +339,98 @@ test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and up
     assert.equal(detailCalls, 1);
     assert.equal(pl2.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
     assert.equal(pl2.tracks[1].album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou fallback tracks (Scenario A)', async () => {
+  const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
+  assert.equal(m.acceptExternalTracks, true);
+
+  const hashExisting = 'cccccccccccccccccccccccccccccccc';
+  const storage = {
+    token: 'tok',
+    userid: '10001',
+    neteaseFallback: {
+      [hashExisting]: { id: 186099, name: '夜曲', artist: '周杰伦', cover: 'https://p1.music.126.net/yequ.jpg', duration: 226000, at: Date.now() },
+    },
+  };
+  setupHost(storage, { neteaseFallback: 'false' }); // explicit external tracks must still work even with auto-match off
+  const realFetch = globalThis.fetch;
+  const addPayloads = [];
+  const expectedExtHash = crypto.createHash('md5').update('netease:186016').digest('hex');
+
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/cloudlist.service/v6/add_song')) {
+        addPayloads.push(JSON.parse(opts.body));
+        return { status: 200, text: async () => JSON.stringify({ status: 1, code: 1 }) };
+      }
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: 'ACG', count: 1 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { count: 1, songs: [{ fileid: 501 }] } }) };
+      }
+      if (u.includes('/v4/get_list_all_file_v3')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 1,
+              info: [{ fileid: 501, hash: expectedExtHash.toUpperCase(), name: '周杰伦 - 晴天.mp3', timelen: 269000 }],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v4/get_list_info') || u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?extadd=' + Date.now());
+
+    // Scenario B: add a NetEase-only song directly into a Kugou playlist.
+    await mod.addToPlaylist({
+      id: 'collection_3_10001_79_0',
+      trackIds: [],
+      externalTracks: [{
+        source: 'netease',
+        id: '186016',
+        name: '晴天',
+        artists: ['周杰伦'],
+        album: '叶惠美',
+        duration: 269000,
+        imageUrl: 'http://p1.music.126.net/qingtian.jpg',
+      }],
+    });
+
+    assert.equal(addPayloads.length, 1);
+    assert.equal(addPayloads[0].listid, 79);
+    assert.equal(addPayloads[0].data[0].name, '周杰伦 - 晴天.mp3');
+    assert.equal(addPayloads[0].data[0].hash, expectedExtHash.toUpperCase());
+    assert.equal(addPayloads[0].data[0].timelen, 269000);
+
+    // Reading the playlist back restores cover + fallback without any NetEase network calls.
+    const pl = await mod.playlist({ id: 'collection_3_10001_79_0' });
+    assert.equal(pl.tracks.length, 1);
+    assert.equal(pl.tracks[0].unavailable, undefined);
+    assert.deepEqual(pl.tracks[0].fallback, { source: 'netease', id: '186016' });
+    assert.equal(pl.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
+    assert.equal(pl.tracks[0].album.name, '叶惠美');
+
+    // Scenario A: adding an uncopyrighted Kugou track whose hash is in neteaseFallback succeeds without playInfo call.
+    await mod.addToPlaylist({
+      id: 'collection_3_10001_79_0',
+      trackIds: [hashExisting + '|0|0|226'],
+    });
+    assert.equal(addPayloads.length, 2);
+    assert.equal(addPayloads[1].data[0].name, '周杰伦 - 夜曲');
+    assert.equal(addPayloads[1].data[0].hash, hashExisting.toUpperCase());
   } finally {
     globalThis.fetch = realFetch;
   }
