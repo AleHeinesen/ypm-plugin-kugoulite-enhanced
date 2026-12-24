@@ -23,8 +23,8 @@ function setupHost(storageInit = {}, settings = {}) {
     language: () => 'zh-CN',
     storage: {
       get: (k) => (store.has(k) ? store.get(k) : null),
-      set: (k, v) => store.set(k, String(v)),
-      delete: (k) => store.delete(k),
+      set: (k, v) => store.set(k, v),
+      remove: (k) => store.delete(k),
     },
     crypto: {
       md5: () => '0123456789abcdef0123456789abcdef',
@@ -121,6 +121,80 @@ test('stream() honors passed quality directly and reports exact delivered tier I
     assert.equal(st.quality, 'hires'); // normalized back to declared ID 'hires'
     assert.equal(st.type, 'flac');
     assert.equal(st.bitRate, 1920000);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('qualities() enables VIP tiers for VIP accounts (checkinCache.vip) and sends vip=1', async () => {
+  // Load module fresh via query string so checkinCache initializes from storage.
+  setupHost({
+    token: 'tok',
+    userid: '10001',
+    checkin: { at: Date.now(), vip: true, signed: true },
+  });
+  const realFetch = globalThis.fetch;
+  try {
+    let sentVip = null;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/v1/get_res_privilege')) {
+        const body = JSON.parse(opts.body);
+        sentVip = body.vip;
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              relate_goods: [
+                { quality: 'flac', privilege: 10, info: { bitrate: 960, filesize: 31000000, extname: 'flac' } },
+                { quality: 'high', privilege: 10, info: { bitrate: 1920, filesize: 64000000, extname: 'flac' } },
+              ],
+            }],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + url);
+    };
+    const mod = await import('../index.js?vip=' + Date.now());
+    const list = await mod.qualities({ id: 'deadbeef000000000000000000000001:123:456:200' });
+    const byId = Object.fromEntries(list.map((x) => [x.id, x]));
+    assert.equal(sentVip, 1);
+    assert.equal(byId.lossless.available, true);
+    assert.equal(byId.hires.available, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('road-2 tracker fallback infers actual quality from bitrate/ext instead of reporting viper_tape', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/v5/url')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 0, errcode: 20018 }) };
+      }
+      if (u.includes('/i/v2/?cmd=25')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            url: 'https://sharefs.kugou.com/fallback.mp3',
+            extName: 'mp3',
+            bitRate: 128000,
+            fileSize: 3200000,
+          }),
+        };
+      }
+      if (u.includes('sharefs.kugou.com') && opts?.headers?.Range) {
+        return { status: 206 };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?road2=' + Date.now());
+    const st = await mod.stream({ id: 'deadbeef000000000000000000000001:123:456:200', quality: 'viper_tape' });
+    assert.equal(st.quality, 'standard');
   } finally {
     globalThis.fetch = realFetch;
   }

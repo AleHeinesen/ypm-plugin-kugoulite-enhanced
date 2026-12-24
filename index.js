@@ -1203,7 +1203,7 @@ async function fetchKugouPrivilege(hash, albumId) {
       }],
       token: auth().token || '',
       userid: Number(auth().userid) || 0,
-      vip: auth().isVip ? 1 : 0,
+      vip: isVip() ? 1 : 0,
     },
   });
   const data = (r.json && r.json.data) || [];
@@ -1303,7 +1303,7 @@ async function songUrl(hash, albumId, audioId, quality) {
     );
     if (!d) continue;
     for (const u of allUrls(d)) {
-      if (await playable(u)) return streamOf(u, d, q);
+      if (await playable(u)) return streamOf(u, d, '');
     }
     if (Number(d.status) === 2) needVip = true;
   }
@@ -1513,6 +1513,10 @@ async function receiveUpgrade() {
 
 let checkinCache = Object.assign({ at: 0, day: '', signed: false, days: 0, vip: false, end: '', claimed: false }, load(CHECKIN_KEY, {}) || {});
 let checkinBusy = null;
+
+function isVip() {
+  return Boolean(loggedIn() && checkinCache && checkinCache.vip);
+}
 
 /**
  * 查一次签到状态，没签就签。
@@ -2119,14 +2123,17 @@ export async function qualities({ id }) {
     const bitRate = rawBr > 0 && rawBr < 10000 ? rawBr * 1000 : rawBr;
     const size = Number(info.filesize || g.filesize || 0);
     const format = String(info.extname || g.extname || '').toLowerCase();
-    const locked = Number(g.privilege || 0) >= 10 && !auth().isVip;
+    const needsVip = Number(g.privilege || 0) >= 10;
+    // 未登录或已确认非 VIP 时置灰禁用；已登录但尚未拉取 VIP 状态时保留可点并标注 VIP，交由 stream 实测。
+    const knownNonVip = !loggedIn() || (checkinCache && checkinCache.at > 0 && !checkinCache.vip);
+    const locked = needsVip && knownNonVip;
     found[tid] = {
       id: tid,
       bitRate,
       size,
       format,
       available: !locked,
-      reason: locked ? 'VIP' : '',
+      reason: needsVip && !isVip() ? 'VIP' : '',
     };
   }
   if (!Object.keys(found).length) return fallbackAll();
