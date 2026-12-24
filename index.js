@@ -1228,6 +1228,27 @@ function tierIdFromGood(g) {
   return '';
 }
 
+const TIER_HASHES = new Map();
+
+function rememberTierHashes(baseHash, priv) {
+  const h = String(baseHash || '').toLowerCase();
+  if (!h || !priv || !Array.isArray(priv.relate_goods)) return null;
+  const map = {};
+  for (const g of priv.relate_goods) {
+    const tid = tierIdFromGood(g);
+    const gh = String((g && g.hash) || '').trim().toLowerCase();
+    if (!tid || !gh) continue;
+    const code = tid === 'standard' ? '128' : tid === 'high' ? '320' : tid === 'lossless' ? 'flac' : 'high';
+    if (!map[code]) map[code] = gh;
+  }
+  if (Object.keys(map).length) {
+    if (TIER_HASHES.size > 500) TIER_HASHES.clear();
+    TIER_HASHES.set(h, map);
+    return map;
+  }
+  return null;
+}
+
 async function fetchKugouPrivilege(hash, albumId) {
   const r = await api('/v1/get_res_privilege', {
     method: 'POST',
@@ -1254,7 +1275,9 @@ async function fetchKugouPrivilege(hash, albumId) {
     },
   });
   const data = (r.json && r.json.data) || [];
-  return Array.isArray(data) ? (data[0] || null) : data;
+  const priv = Array.isArray(data) ? (data[0] || null) : data;
+  rememberTierHashes(hash, priv);
+  return priv;
 }
 
 // 酷狗在账号没权益/歌曲没这档时，有时还是会回一个低档 URL（而不是报错），
@@ -1263,6 +1286,8 @@ function qualityLooksValid(q, d) {
   const ext = String((d && (d.extName || d.extname)) || '').toLowerCase();
   const br = Number((d && (d.bitRate || d.bitrate)) || 0);
   if (q === 'high') return ext === 'flac' && br >= 1000000;
+  if (q === 'flac') return ext === 'flac' || br >= 800000;
+  if (q === '320') return !br || br >= 256000;
   return true;
 }
 
@@ -1279,8 +1304,19 @@ async function songUrl(hash, albumId, audioId, quality) {
   // 另一类失败：签名正常、地址也给了，但请求根本没连上（网络抖动/代理抽风）。
   let netBroken = false;
 
-  // 一路：概念版 /v5/url。地址多在 fs.youthandroid*.kugou.com，只认 http。
+  let tierMapLoaded = TIER_HASHES.has(h);
+  const ensureTierMap = async () => {
+    if (!tierMapLoaded) {
+      tierMapLoaded = true;
+      await fetchKugouPrivilege(h, albumId).catch(() => null);
+    }
+    return TIER_HASHES.get(h) || null;
+  };
+
+  // 按音质档位从高到低依次尝试：同一档位先走概念版 /v5/url（一路），失败再走
+  // 老 tracker cmd=25（二路，使用该档位自己的 hash），避免一路降档前跳过二路的高码率。
   for (const q of chain) {
+    // 一路：概念版 /v5/url。地址多在 fs.youthandroid*.kugou.com，只认 http。
     const r = await api('/v5/url', {
       router: 'trackercdn.kugou.com',
       keyHash: h,
@@ -1311,44 +1347,47 @@ async function songUrl(hash, albumId, audioId, quality) {
     const urls = allUrls(d);
     if (urls.length && !qualityLooksValid(q, d)) {
       lastError = T('酷狗没有提供这个音质，已经往下一档回退');
-      continue;
+    } else {
+      let sawDenied = false;
+      let sawNetErr = false;
+      for (const u of urls) {
+        const st = await probe(u);
+        if (st === 'ok') return streamOf(u, d, q);
+        if (st === 'denied') sawDenied = true;
+        else sawNetErr = true;
+      }
+      if (urls.length) {
+        // 全是「没连上」时是网络问题，不能算 CDN 地区拦截。
+        cdnBlocked = sawDenied && !sawNetErr;
+        if (sawNetErr && !sawDenied) netBroken = true;
+        lastError = T('取到的播放地址打不开');
+      }
+      if (errcode === 20028 || errcode === 20029) needSignIn = true;
+      if (Number(d.status) === 2 || Number(d.error_code) === 20018) needVip = true;
+      // 不能无条件覆盖：上面刚写进去的「地址打不开」是有用信息。
+      const msg = String(d.error || (r.json && r.json.error) || d.errmsg || '');
+      if (msg) lastError = msg;
     }
-    let sawDenied = false;
-    let sawNetErr = false;
-    for (const u of urls) {
-      const st = await probe(u);
-      if (st === 'ok') return streamOf(u, d, q);
-      if (st === 'denied') sawDenied = true;
-      else sawNetErr = true;
-    }
-    if (urls.length) {
-      // 全是「没连上」时是网络问题，不能算 CDN 地区拦截。
-      cdnBlocked = sawDenied && !sawNetErr;
-      if (sawNetErr && !sawDenied) netBroken = true;
-      lastError = T('取到的播放地址打不开');
-    }
-    if (errcode === 20028 || errcode === 20029) needSignIn = true;
-    if (Number(d.status) === 2 || Number(d.error_code) === 20018) needVip = true;
-    // 不能无条件覆盖：上面刚写进去的「地址打不开」是有用信息。
-    const msg = String(d.error || (r.json && r.json.error) || d.errmsg || '');
-    if (msg) lastError = msg;
-  }
 
-  // 二路：老 tracker（pid=409 + appid=1000）。它给的是 sharefs.kugou.com，
-  // 证书正常，https 可用；v5 抽风时这条路通常还在。
-  for (const q of chain) {
+    // 二路：老 tracker（pid=409 + appid=1000）。它给的是 sharefs.kugou.com，
+    // 证书正常，https 可用；v5 抽风或给低码率时，用该档位自己的 hash 尝试取流。
+    const tierMap = q !== '128' ? await ensureTierMap() : (TIER_HASHES.get(h) || null);
+    const qh = (tierMap && tierMap[q]) || h;
     const bits = q === '128' ? 128000 : q === '320' ? 320000 : 0;
-    const d = await httpJson(
-      'https://trackercdn.kugou.com/i/v2/?cmd=25&hash=' + h +
-      '&key=' + md5(h + 'kgcloudv2') +
+    const d2 = await httpJson(
+      'https://trackercdn.kugou.com/i/v2/?cmd=25&hash=' + qh +
+      '&key=' + md5(qh + 'kgcloudv2') +
       '&pid=409&behavior=play&appid=1000&clientver=' + CLIENTVER +
       (bits ? '&bitrate=' + bits : ''),
     );
-    if (!d) continue;
-    for (const u of allUrls(d)) {
-      if (await playable(u)) return streamOf(u, d, '');
+    if (d2) {
+      if (!allUrls(d2).length || qualityLooksValid(q, d2)) {
+        for (const u of allUrls(d2)) {
+          if (await playable(u)) return streamOf(u, d2, '');
+        }
+      }
+      if (Number(d2.status) === 2) needVip = true;
     }
-    if (Number(d.status) === 2) needVip = true;
   }
 
   // 三路：移动端 playInfo，匿名可取，只给免费曲。

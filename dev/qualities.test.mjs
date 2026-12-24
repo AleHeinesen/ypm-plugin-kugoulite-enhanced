@@ -169,24 +169,55 @@ test('qualities() enables VIP tiers for VIP accounts (checkinCache.vip) and send
   }
 });
 
-test('road-2 tracker fallback infers actual quality from bitrate/ext instead of reporting viper_tape', async () => {
+test('road-2 tracker uses per-tier 320k hash from relate_goods instead of downgrading to 128k', async () => {
   setupHost();
   const realFetch = globalThis.fetch;
+  const h128 = 'deadbeef000000000000000000000001';
+  const h320 = 'cafebabe000000000000000000000320';
+  const requestedHashes = [];
   try {
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
-      if (u.includes('/v5/url')) {
-        return { status: 200, text: async () => JSON.stringify({ status: 0, errcode: 20018 }) };
-      }
-      if (u.includes('/i/v2/?cmd=25')) {
+      if (u.includes('/v1/get_res_privilege')) {
         return {
           status: 200,
           text: async () => JSON.stringify({
             status: 1,
-            url: 'https://sharefs.kugou.com/fallback.mp3',
+            data: [{
+              relate_goods: [
+                { quality: '128', hash: h128, privilege: 0, info: { bitrate: 128, filesize: 3100000, extname: 'mp3' } },
+                { quality: '320', hash: h320, privilege: 0, info: { bitrate: 320, filesize: 7760000, extname: 'mp3' } },
+              ],
+            }],
+          }),
+        };
+      }
+      if (u.includes('/v5/url')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 0, errcode: 20018 }) };
+      }
+      if (u.includes('/i/v2/?cmd=25')) {
+        const hash = new URL(u).searchParams.get('hash');
+        requestedHashes.push(hash);
+        if (hash === h320) {
+          return {
+            status: 200,
+            text: async () => JSON.stringify({
+              status: 1,
+              url: 'https://sharefs.kugou.com/real320.mp3',
+              extName: 'mp3',
+              bitRate: 320000,
+              fileSize: 7760000,
+            }),
+          };
+        }
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            url: 'https://sharefs.kugou.com/fallback128.mp3',
             extName: 'mp3',
             bitRate: 128000,
-            fileSize: 3200000,
+            fileSize: 3100000,
           }),
         };
       }
@@ -196,8 +227,10 @@ test('road-2 tracker fallback infers actual quality from bitrate/ext instead of 
       throw new Error('unexpected url: ' + u);
     };
     const mod = await import('../index.js?road2=' + Date.now());
-    const st = await mod.stream({ id: 'deadbeef000000000000000000000001:123:456:200', quality: 'viper_tape' });
-    assert.equal(st.quality, 'standard');
+    const st = await mod.stream({ id: h128 + '|123|456|200', quality: 'high' });
+    assert.equal(requestedHashes[0], h320);
+    assert.equal(st.quality, 'high');
+    assert.equal(st.bitRate, 320000);
   } finally {
     globalThis.fetch = realFetch;
   }
