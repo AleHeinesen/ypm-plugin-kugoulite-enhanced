@@ -931,19 +931,22 @@ async function attachNeteaseFallbacks(tracks) {
   save(NETEASE_FALLBACK_KEY, map);
 }
 
-async function neteaseStreamForId(id) {
+async function neteaseStreamForId(id, quality) {
   const neId = Number(id) || 0;
   if (!neId) throw fail(T('没有可用的网易云歌曲'), 'unavailable');
-  const br = settingQuality() === 'standard' ? 128000 : 999000;
+  const wantStd = String(quality || '') === 'standard';
+  const br = wantStd ? 128000 : 999000;
   const j = await neJson('https://music.163.com/api/song/enhance/player/url?ids=' +
     encodeURIComponent('[' + neId + ']') + '&br=' + br);
   const x = ((j && j.data) || [])[0] || {};
   if (!x.url) throw fail(T('网易云也拿不到这首歌的播放地址'), 'unavailable');
+  const gotBr = Number(x.br || 0);
+  const actualQ = wantStd || (gotBr > 0 && gotBr <= 160000) ? 'standard' : 'high';
   const out = {
     url: String(x.url),
     type: String(x.type || 'mp3'),
-    quality: String(x.level || ''),
-    bitRate: Number(x.br || 0),
+    quality: actualQ,
+    bitRate: gotBr,
     size: Number(x.size || 0),
     headers: { Referer: 'https://music.163.com/', 'User-Agent': NETEASE_UA },
   };
@@ -1117,11 +1120,94 @@ const QUALITY_CHAIN = {
   dj: ['dj', 'high', 'flac', '320', '128'],
 };
 
+const KUGOU_AUDIO_TIERS = [
+  'standard', 'high', 'lossless', 'hires', 'super',
+  'viper_clear', 'viper_tape', 'viper_atmos', 'viper_hifi', 'dolby', 'multitrack',
+];
+const KUGOU_MAGIC_TIERS = ['piano', 'acappella', 'subwoofer', 'ancient', 'surnay', 'dj'];
+const KUGOU_CODE_TO_ID = {
+  '128': 'standard',
+  '320': 'high',
+  flac: 'lossless',
+  high: 'hires',
+  super: 'super',
+  viper_clear: 'viper_clear',
+  viper_tape: 'viper_tape',
+  viper_atmos: 'viper_atmos',
+  viper_hifi: 'viper_hifi',
+  dolby: 'dolby',
+  multitrack: 'multitrack',
+  piano: 'piano',
+  acappella: 'acappella',
+  subwoofer: 'subwoofer',
+  ancient: 'ancient',
+  surnay: 'surnay',
+  dj: 'dj',
+};
+
 function qualityLabel(bitRate, ext) {
   if (/flac|ape|wav/i.test(ext || '')) return 'lossless';
   if (bitRate >= 900000) return 'lossless';
   if (bitRate >= 256000) return 'high';
   return 'standard';
+}
+
+function kugouCodeToId(code, d) {
+  const c = String(code || '').toLowerCase();
+  if (c && Object.prototype.hasOwnProperty.call(KUGOU_CODE_TO_ID, c)) {
+    return KUGOU_CODE_TO_ID[c];
+  }
+  const ext = String((d && (d.extName || d.extname)) || '').toLowerCase();
+  const br = Number((d && (d.bitRate || d.bitrate)) || 0);
+  return qualityLabel(br, ext);
+}
+
+// 从酷狗 relate_goods 单条识别它对应的插件音质 ID。
+function tierIdFromGood(g) {
+  if (!g || typeof g !== 'object') return '';
+  const q = String(g.quality || '').toLowerCase();
+  if (q && Object.prototype.hasOwnProperty.call(KUGOU_CODE_TO_ID, q)) return KUGOU_CODE_TO_ID[q];
+  const level = Number(g.level || 0);
+  if (level === 2) return 'standard';
+  if (level === 4) return 'high';
+  if (level === 5) return 'lossless';
+  if (level === 6) return 'hires';
+  const info = g.info || {};
+  const ext = String(info.extname || g.extname || '').toLowerCase();
+  const br = Number(info.bitrate || g.bitrate || 0);
+  if (ext === 'flac' && br >= 1000) return br >= 1500 ? 'hires' : 'lossless';
+  if (br >= 300) return 'high';
+  if (br >= 100) return 'standard';
+  return '';
+}
+
+async function fetchKugouPrivilege(hash, albumId) {
+  const r = await api('/v1/get_res_privilege', {
+    method: 'POST',
+    router: 'media.store.kugou.com',
+    data: {
+      appid: Number(APPID),
+      area_code: '1',
+      behavior: 'play',
+      clientver: String(CLIENTVER),
+      need_hash_offset: 1,
+      relate: 1,
+      resource: [{
+        album_audio_id: 0,
+        album_id: String(Number(albumId) || 0),
+        hash: String(hash || '').toLowerCase(),
+        id: 0,
+        name: '',
+        page_id: 0,
+        type: 'audio',
+      }],
+      token: auth().token || '',
+      userid: Number(auth().userid) || 0,
+      vip: auth().isVip ? 1 : 0,
+    },
+  });
+  const data = (r.json && r.json.data) || [];
+  return Array.isArray(data) ? (data[0] || null) : data;
 }
 
 // 酷狗在账号没权益/歌曲没这档时，有时还是会回一个低档 URL（而不是报错），
@@ -1188,7 +1274,7 @@ async function songUrl(hash, albumId, audioId, quality) {
     let sawNetErr = false;
     for (const u of urls) {
       const st = await probe(u);
-      if (st === 'ok') return streamOf(u, d);
+      if (st === 'ok') return streamOf(u, d, q);
       if (st === 'denied') sawDenied = true;
       else sawNetErr = true;
     }
@@ -1217,7 +1303,7 @@ async function songUrl(hash, albumId, audioId, quality) {
     );
     if (!d) continue;
     for (const u of allUrls(d)) {
-      if (await playable(u)) return streamOf(u, d);
+      if (await playable(u)) return streamOf(u, d, q);
     }
     if (Number(d.status) === 2) needVip = true;
   }
@@ -1298,14 +1384,14 @@ function allUrls(d) {
 }
 
 // 把取流结果拼成宿主认识的 AudioStream。
-function streamOf(url, d) {
+function streamOf(url, d, matchedCode) {
   const ext = String((d && (d.extName || d.extname)) || 'mp3').toLowerCase();
   const bitRate = Number((d && (d.bitRate || d.bitrate)) || 0);
   return {
     // 酷狗 CDN 只认 http：换成 https 会 403，且 fs.youthandroid* 的证书是错的。
     url: String(url),
     type: ext,
-    quality: qualityLabel(bitRate, ext),
+    quality: kugouCodeToId(matchedCode, d),
     bitRate,
     size: Number((d && (d.fileSize || d.filesize)) || 0),
     headers: {},
@@ -1994,23 +2080,77 @@ async function findLikedFileId(hash) {
   return 0;
 }
 
-// 插件设置里选的音质。空字符串表示「跟随播放器」，用宿主传进来的那一档。
-// 宿主现在固定传 high（lib/state.dart 调 sources.stream 不带 quality），
-// 所以想让用户自己选，只能在插件侧覆盖。
-function settingQuality() {
+// 兼容旧版：仅当宿主未传 quality 时才回退读旧插件设置。
+function resolveRequestedQuality(quality) {
+  const q = String(quality || '').trim();
+  if (q && Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, q)) return q;
   let v = '';
   try { v = String(host.setting('quality') || '').trim(); } catch (e) { v = ''; }
-  // 用 hasOwnProperty 而不是直接取：QUALITY_CHAIN 是普通对象，
-  // 直接 QUALITY_CHAIN['constructor'] 会拿到构造函数，不是档位。
-  return Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, v) ? v : '';
+  return Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, v) ? v : 'high';
+}
+
+export async function qualities({ id }) {
+  const t = parseId(id);
+  if (!t.hash) return [];
+  const ne = neteaseFallbackForHash(t.hash);
+  if (ne && neteaseFallbackOn()) {
+    return [
+      { id: 'standard', description: T('网易云补源 · 128 kbps'), bitRate: 128000, format: 'mp3', available: true },
+      { id: 'high', description: T('网易云补源 · 320 kbps'), bitRate: 320000, format: 'mp3', available: true },
+    ];
+  }
+  const fallbackAll = () => [...KUGOU_AUDIO_TIERS, ...KUGOU_MAGIC_TIERS].map((tier) => ({ id: tier, available: true }));
+  let priv = null;
+  try {
+    priv = await fetchKugouPrivilege(t.hash, t.albumId);
+  } catch (e) {
+    return fallbackAll();
+  }
+  const goods = (priv && Array.isArray(priv.relate_goods)) ? priv.relate_goods : [];
+  if (!goods.length) return fallbackAll();
+
+  const found = {};
+  for (const g of goods) {
+    const tid = tierIdFromGood(g);
+    if (!tid || found[tid]) continue;
+    const info = g.info || {};
+    const rawBr = Number(info.bitrate || g.bitrate || 0);
+    // 酷狗 privilege 接口的 bitrate 有时是 kbps（如 320），有时是 bps（如 320000）。
+    const bitRate = rawBr > 0 && rawBr < 10000 ? rawBr * 1000 : rawBr;
+    const size = Number(info.filesize || g.filesize || 0);
+    const format = String(info.extname || g.extname || '').toLowerCase();
+    const locked = Number(g.privilege || 0) >= 10 && !auth().isVip;
+    found[tid] = {
+      id: tid,
+      bitRate,
+      size,
+      format,
+      available: !locked,
+      reason: locked ? 'VIP' : '',
+    };
+  }
+  if (!Object.keys(found).length) return fallbackAll();
+
+  const out = [];
+  for (const tier of KUGOU_AUDIO_TIERS) {
+    if (found[tier]) {
+      out.push(found[tier]);
+    } else {
+      out.push({ id: tier, available: false, reason: T('此歌曲暂无') });
+    }
+  }
+  for (const tier of KUGOU_MAGIC_TIERS) {
+    out.push({ id: tier, available: true });
+  }
+  return out;
 }
 
 export async function stream({ id, quality }) {
   const t = parseId(id);
   if (!t.hash) throw fail(T('这首歌没有可播放的地址'), 'unavailable');
+  const q = resolveRequestedQuality(quality);
   const ne = neteaseFallbackForHash(t.hash);
-  if (ne && neteaseFallbackOn()) return await neteaseStreamForId(ne.id);
-  const q = settingQuality() || String(quality || 'high');
+  if (ne && neteaseFallbackOn()) return await neteaseStreamForId(ne.id, q);
   return await songUrl(t.hash, t.albumId, t.audioId, q);
 }
 

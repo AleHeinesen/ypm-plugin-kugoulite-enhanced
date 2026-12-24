@@ -89,7 +89,7 @@ const KNOWN = new Set([
   'library', 'liked', 'isLiked', 'like', 'savedAlbums', 'saveAlbum', 'followArtist', 'recent', 'played',
   'album', 'artist', 'playlists', 'playlist', 'savePlaylist', 'createPlaylist', 'renamePlaylist',
   'deletePlaylist', 'addToPlaylist', 'removeFromPlaylist', 'movePlaylistTrack',
-  'stream', 'lyrics', 'similar', 'station', 'dislike',
+  'stream', 'qualities', 'lyrics', 'similar', 'station', 'dislike',
   'comments', 'postComment', 'likeComment', 'trackMenu', 'menuAction',
 ]);
 
