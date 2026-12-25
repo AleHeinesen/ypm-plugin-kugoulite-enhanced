@@ -589,6 +589,23 @@ function toTracks(list) {
   return out;
 }
 
+function kugouIntroText(raw) {
+  if (!raw || typeof raw !== 'object') return '';
+  if (Array.isArray(raw.long_intro) && raw.long_intro.length) {
+    const parts = [];
+    for (const sec of raw.long_intro) {
+      if (!sec) continue;
+      const title = String(sec.title || '').trim();
+      const content = String(sec.content || '').trim();
+      if (title && content) parts.push(title + '\n' + content);
+      else if (content) parts.push(content);
+    }
+    if (parts.length) return parts.join('\n\n');
+  }
+  const s = pick(raw, 'intro', 'long_intro', 'description');
+  return typeof s === 'string' ? s.trim() : '';
+}
+
 function toAlbum(raw) {
   const cover = pick(raw, 'sizable_cover', 'cover', 'img', 'Image', 'album_cover') || pick(raw.album_info || {}, 'cover');
   const artists = [];
@@ -601,7 +618,7 @@ function toAlbum(raw) {
     artists.push({ id: sid && sid !== '0' ? sid : String(raw.singer), name: String(raw.singer) });
   }
   const id = pick(raw, 'album_id', 'AlbumID', 'albumid', 'id');
-  return {
+  const out = {
     id: String(id === undefined ? '' : id),
     name: String(pick(raw, 'album_name', 'AlbumName', 'albumname', 'name') || ''),
     imageUrl: img(cover, 400),
@@ -610,16 +627,22 @@ function toAlbum(raw) {
     trackCount: Number(pick(raw, 'songcount', 'song_count', 'track_count') || 0),
     kind: 'album',
   };
+  const desc = kugouIntroText(raw);
+  if (desc) out.description = desc;
+  return out;
 }
 
 function toArtist(raw) {
   const id = pick(raw, 'author_id', 'AuthorId', 'singerid', 'id');
-  return {
+  const out = {
     id: String(id === undefined ? '' : id),
     name: String(pick(raw, 'author_name', 'AuthorName', 'SingerName', 'name') || ''),
     imageUrl: img(pick(raw, 'sizable_avatar', 'Avatar', 'img', 'avatar'), 240),
     following: false,
   };
+  const desc = kugouIntroText(raw);
+  if (desc) out.description = desc;
+  return out;
 }
 
 function toPlaylist(raw) {
