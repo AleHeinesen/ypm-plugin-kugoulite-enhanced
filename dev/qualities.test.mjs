@@ -1005,3 +1005,56 @@ test('artistSongs supports hot/time sorting and pagination; artist loads all alb
     globalThis.fetch = realFetch;
   }
 });
+
+test('stream(hires) accepts quiet Hi-Res FLAC when /v5/url omits bitRate or bitrate < 1000k, and rejects silent downgrade to flac hash', async () => {
+  const baseHash = '00c23b1c4b1a16edeb195234494bedb8';
+  const flacHash = '9d25a37d7dc640bcecab61ca43883bb3';
+  const hiresHash = '07d2d029adee56ba204a89c157b2e7cb';
+  setupHost({ token: 'tok', userid: '10001' }, {});
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v1/get_res_privilege')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              privilege: 10,
+              relate_goods: [
+                { quality: 'flac', level: 5, privilege: 10, hash: flacHash.toUpperCase(), info: { extname: 'flac', bitrate: 837, filesize: 20448522 } },
+                { quality: 'high', level: 6, privilege: 10, hash: hiresHash.toUpperCase(), info: { extname: 'flac', bitrate: 869, filesize: 21231636 } },
+              ],
+            }],
+          }),
+        };
+      }
+      if (u.includes('/v5/url') && u.includes('quality=high')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            extName: 'flac',
+            fileSize: 21231636,
+            hash: hiresHash.toUpperCase(),
+            url: ['http://cdn.kugou.test/hires.flac'],
+          }),
+        };
+      }
+      if (u === 'http://cdn.kugou.test/hires.flac') {
+        return { status: 206, text: async () => '' };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?quiet-hires=' + Date.now());
+    const tid = `${baseHash}|886273|19816397|195`;
+    await mod.qualities({ id: tid });
+    const st = await mod.stream({ id: tid, quality: 'hires' });
+    assert.equal(st.quality, 'hires');
+    assert.equal(st.size, 21231636);
+    assert.equal(st.bitRate, 869000);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

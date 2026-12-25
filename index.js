@@ -1499,21 +1499,28 @@ function tierIdFromGood(g) {
 }
 
 const TIER_HASHES = new Map();
+const TIER_BITRATES = new Map();
 
 function rememberTierHashes(baseHash, priv) {
   const h = String(baseHash || '').toLowerCase();
   if (!h || !priv || !Array.isArray(priv.relate_goods)) return null;
   const map = {};
+  const brMap = {};
   for (const g of priv.relate_goods) {
     const tid = tierIdFromGood(g);
     const gh = String((g && g.hash) || '').trim().toLowerCase();
     if (!tid || !gh) continue;
     const code = tid === 'standard' ? '128' : tid === 'high' ? '320' : tid === 'lossless' ? 'flac' : 'high';
     if (!map[code]) map[code] = gh;
+    const info = (g && g.info) || {};
+    const kbps = Number(info.bitrate || g.bitrate || 0);
+    if (kbps > 0 && !brMap[code]) brMap[code] = kbps < 10000 ? kbps * 1000 : kbps;
   }
   if (Object.keys(map).length) {
     if (TIER_HASHES.size > 500) TIER_HASHES.clear();
     TIER_HASHES.set(h, map);
+    if (TIER_BITRATES.size > 500) TIER_BITRATES.clear();
+    TIER_BITRATES.set(h, brMap);
     return map;
   }
   return null;
@@ -1551,12 +1558,28 @@ async function fetchKugouPrivilege(hash, albumId) {
 }
 
 // 酷狗在账号没权益/歌曲没这档时，有时还是会回一个低档 URL（而不是报错），
-// 用格式/码率做个粗判，不像所选档就继续往下降。
-function qualityLooksValid(q, d) {
+// 用格式、码率及已记录的各档 hash 判断是否被静默降档。
+// 注意：/v5/url?quality=high 经常不返回 bitRate，且安静曲目的 24-bit FLAC
+// 压缩后码率完全可能低于 1000 kbps（如 869 kbps），不能误判为无效。
+function qualityLooksValid(q, d, tierMap) {
   const ext = String((d && (d.extName || d.extname)) || '').toLowerCase();
   const br = Number((d && (d.bitRate || d.bitrate)) || 0);
-  if (q === 'high') return ext === 'flac' && br >= 1000000;
-  if (q === 'flac') return ext === 'flac' || br >= 800000;
+  const retHash = String((d && d.hash) || '').trim().toLowerCase();
+  if (q === 'high') {
+    if (ext && ext !== 'flac') return false;
+    if (br > 0 && br < 400000) return false;
+    if (tierMap && tierMap.high && retHash) {
+      if (tierMap.flac && tierMap.flac !== tierMap.high && retHash === tierMap.flac) return false;
+      if (tierMap['320'] && retHash === tierMap['320']) return false;
+      if (tierMap['128'] && retHash === tierMap['128']) return false;
+    }
+    return ext === 'flac' || !ext;
+  }
+  if (q === 'flac') {
+    if (ext && ext !== 'flac') return false;
+    if (br > 0 && br < 400000) return false;
+    return ext === 'flac' || br >= 400000;
+  }
   if (q === '320') return !br || br >= 256000;
   return true;
 }
@@ -1615,14 +1638,15 @@ async function songUrl(hash, albumId, audioId, quality) {
     const d = (r.json && (r.json.data || r.json)) || {};
     const errcode = Number(d.errcode !== undefined ? d.errcode : (r.json && r.json.errcode) || 0);
     const urls = allUrls(d);
-    if (urls.length && !qualityLooksValid(q, d)) {
+    const knownTierMap = TIER_HASHES.get(h) || null;
+    if (urls.length && !qualityLooksValid(q, d, knownTierMap)) {
       lastError = T('酷狗没有提供这个音质，已经往下一档回退');
     } else {
       let sawDenied = false;
       let sawNetErr = false;
       for (const u of urls) {
         const st = await probe(u);
-        if (st === 'ok') return streamOf(u, d, q);
+        if (st === 'ok') return streamOf(u, d, q, h);
         if (st === 'denied') sawDenied = true;
         else sawNetErr = true;
       }
@@ -1651,9 +1675,9 @@ async function songUrl(hash, albumId, audioId, quality) {
       (bits ? '&bitrate=' + bits : ''),
     );
     if (d2) {
-      if (!allUrls(d2).length || qualityLooksValid(q, d2)) {
+      if (!allUrls(d2).length || qualityLooksValid(q, d2, tierMap)) {
         for (const u of allUrls(d2)) {
-          if (await playable(u)) return streamOf(u, d2, '');
+          if (await playable(u)) return streamOf(u, d2, q, h);
         }
       }
       if (Number(d2.status) === 2) needVip = true;
@@ -1736,16 +1760,26 @@ function allUrls(d) {
 }
 
 // 把取流结果拼成宿主认识的 AudioStream。
-function streamOf(url, d, matchedCode) {
+function streamOf(url, d, matchedCode, baseHash) {
   const ext = String((d && (d.extName || d.extname)) || 'mp3').toLowerCase();
-  const bitRate = Number((d && (d.bitRate || d.bitrate)) || 0);
+  const size = Number((d && (d.fileSize || d.filesize)) || 0);
+  let bitRate = Number((d && (d.bitRate || d.bitrate)) || 0);
+  if (!bitRate && baseHash && matchedCode) {
+    const brMap = TIER_BITRATES.get(String(baseHash).toLowerCase());
+    if (brMap && brMap[matchedCode]) bitRate = brMap[matchedCode];
+  }
+  if (!bitRate && size > 0) {
+    const durMs = Number((d && (d.timeLength || d.timelen)) || 0);
+    const durSec = durMs > 1000 ? durMs / 1000 : durMs;
+    if (durSec > 0) bitRate = Math.round((size * 8) / durSec);
+  }
   return {
     // 酷狗 CDN 只认 http：换成 https 会 403，且 fs.youthandroid* 的证书是错的。
     url: String(url),
     type: ext,
     quality: kugouCodeToId(matchedCode, d),
     bitRate,
-    size: Number((d && (d.fileSize || d.filesize)) || 0),
+    size,
     headers: {},
   };
 }
