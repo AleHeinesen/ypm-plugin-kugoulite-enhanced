@@ -2543,24 +2543,70 @@ function mapKugouComment(c, defaultContext) {
 
 async function fetchKugouComments(code, extraQuery, defaultCtxFallback, { sort, offset, cursor }) {
   const off = Math.max(0, Math.floor(Number(offset || 0)));
-  const page = parseKugouPage(cursor, off);
+  const rawCursor = String(cursor || '').trim();
   const hot = String(sort || 'hot') !== 'new';
-  const baseParams = 'code=' + code + '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' + extraQuery;
-  const url = hot
-    ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
-    : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
-  const j = await httpJson(url);
-  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false, cursor: '', sorts: ['hot', 'new'] };
-  const defaultCtx = String(j.childrenid || defaultCtxFallback || '');
-  const raw = Array.isArray(j.list) ? j.list : [];
-  const items = [];
-  for (const c of raw) {
-    const mapped = mapKugouComment(c, defaultCtx);
-    if (mapped) items.push(mapped);
+  const fetchPage = async (useHot, page) => {
+    const baseParams = 'code=' + code + '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' + extraQuery;
+    const url = useHot
+      ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
+      : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
+    const j = await httpJson(url);
+    if (!j || typeof j !== 'object') return { items: [], rawLen: 0, total: 0 };
+    const defaultCtx = String(j.childrenid || defaultCtxFallback || '');
+    const raw = Array.isArray(j.list) ? j.list : [];
+    const items = [];
+    for (const c of raw) {
+      const mapped = mapKugouComment(c, defaultCtx);
+      if (mapped) items.push(mapped);
+    }
+    const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
+    return { items, rawLen: raw.length, total };
+  };
+
+  if (!hot) {
+    const page = parseKugouPage(rawCursor, off);
+    const res = await fetchPage(false, page);
+    const more = res.rawLen > 0 && (res.total > 0 ? off + res.rawLen < res.total : res.rawLen >= COMMENT_PAGE_SIZE);
+    return { comments: res.items, total: res.total, more, cursor: more ? 'p' + (page + 1) : '', sorts: ['hot', 'new'] };
   }
-  const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
-  const more = raw.length > 0 && (total > 0 ? off + raw.length < total : raw.length >= COMMENT_PAGE_SIZE);
-  return { comments: items, total, more, cursor: more ? 'p' + (page + 1) : '', sorts: ['hot', 'new'] };
+
+  // Hot comments fallback continuation (after topliked is exhausted, continue
+  // seamlessly through all comments like the official Kugou client).
+  if (rawCursor.startsWith('fb:')) {
+    const fbPage = parseKugouPage(rawCursor.slice(3), off);
+    const res = await fetchPage(false, fbPage);
+    const more = res.rawLen > 0 && (res.total > 0 ? fbPage * COMMENT_PAGE_SIZE < res.total : res.rawLen >= COMMENT_PAGE_SIZE);
+    return { comments: res.items, total: res.total, more, cursor: more ? 'fb:p' + (fbPage + 1) : '', sorts: ['hot', 'new'] };
+  }
+
+  const page = parseKugouPage(rawCursor, off);
+  const hotRes = await fetchPage(true, page);
+  const hasMoreHot = hotRes.rawLen > 0 && (hotRes.total > 0 ? off + hotRes.rawLen < hotRes.total : hotRes.rawLen >= COMMENT_PAGE_SIZE);
+  // If topliked still has more pages, keep paginating topliked.
+  if (hasMoreHot) {
+    return { comments: hotRes.items, total: hotRes.total, more: true, cursor: 'p' + (page + 1), sorts: ['hot', 'new'] };
+  }
+
+  // Kugou's topliked endpoint only returns comments above a like threshold and
+  // can return empty (or finish early) even when the track has comments.
+  // Once topliked is exhausted, append from getCommentWithLike so hot & latest
+  // totals stay consistent and never falsely show "no comments".
+  const fbRes = await fetchPage(false, 1);
+  const seen = new Set(hotRes.items.map((c) => c.id));
+  const extra = fbRes.items.filter((c) => c.id && !seen.has(c.id));
+  if (hotRes.items.length === 0 && page === 1 && extra.length > 1) {
+    extra.sort((a, b) => (b.likes - a.likes) || (b.time - a.time));
+  }
+  const combined = [...hotRes.items, ...extra];
+  const total = Math.max(hotRes.total, fbRes.total, combined.length);
+  const more = fbRes.rawLen > 0 && (fbRes.total > COMMENT_PAGE_SIZE || fbRes.rawLen >= COMMENT_PAGE_SIZE);
+  return {
+    comments: combined,
+    total,
+    more,
+    cursor: more ? 'fb:p2' : '',
+    sorts: ['hot', 'new'],
+  };
 }
 
 async function fetchKugouCommentReplies(code, childrenid, tid, mixsongid, { offset, cursor }) {

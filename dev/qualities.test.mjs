@@ -814,3 +814,43 @@ test('playlist does not block on slow NetEase fallback searches and album fetche
     globalThis.fetch = realFetch;
   }
 });
+
+test('hot comments fall back to getCommentWithLike when topliked returns empty', async () => {
+  setupHost({}, {});
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('r/v1/rank/topliked')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ list: [], combine_count: 0, count: 0 }),
+        };
+      }
+      if (u.includes('r=commentsv2/getCommentWithLike')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            combine_count: 3,
+            count: 3,
+            list: [
+              { id: '1', content: '沙发', user_name: 'A', addtime: '2026-10-01 10:00:00', like: { likenum: 1 } },
+              { id: '2', content: '超好听', user_name: 'B', addtime: '2026-10-02 10:00:00', like: { likenum: 5 } },
+              { id: '3', content: '打卡', user_name: 'C', addtime: '2026-10-03 10:00:00', like: { likenum: 0 } },
+            ],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?hotfb=' + Date.now());
+    const hash = '11111111111111111111111111111111';
+    const res = await mod.comments({ id: hash + '|0|0|157', sort: 'hot' });
+    assert.equal(res.total, 3);
+    assert.equal(res.comments.length, 3);
+    // Sorted by likes descending when falling back from empty topliked.
+    assert.deepEqual(res.comments.map((c) => c.id), ['2', '1', '3']);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
