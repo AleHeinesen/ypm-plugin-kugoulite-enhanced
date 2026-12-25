@@ -650,6 +650,11 @@ function toAlbum(raw) {
     artists.push({ id: sid && sid !== '0' ? sid : String(raw.singer), name: String(raw.singer) });
   }
   const id = pick(raw, 'album_id', 'AlbumID', 'albumid', 'id');
+  const rawType = String(pick(raw, 'type', 'album_type') || '').toLowerCase();
+  const kind = rawType.includes('单曲') || rawType.includes('single') ? 'single'
+    : rawType.includes('ep') || rawType.includes('迷你') ? 'ep'
+    : rawType.includes('精选') || rawType.includes('合辑') || rawType.includes('compilation') ? 'compilation'
+    : 'album';
   const out = {
     id: String(id === undefined ? '' : id),
     name: String(pick(raw, 'album_name', 'AlbumName', 'albumname', 'name') || ''),
@@ -657,7 +662,7 @@ function toAlbum(raw) {
     artists,
     released: String(pick(raw, 'publish_date', 'publish_time', 'PublishDate') || ''),
     trackCount: Number(pick(raw, 'songcount', 'song_count', 'track_count') || 0),
-    kind: 'album',
+    kind,
   };
   const desc = kugouIntroText(raw);
   if (desc) out.description = desc;
@@ -780,7 +785,7 @@ async function artistInfo(id) {
   return (r.json && r.json.data) || {};
 }
 
-async function artistSongs(id, page, pagesize, sort) {
+async function artistSongsPage(id, page, pagesize, sort) {
   const clienttime = Math.floor(Date.now() / 1000);
   const r = await api('/kmr/v1/audio_group/author', {
     method: 'POST',
@@ -795,7 +800,7 @@ async function artistSongs(id, page, pagesize, sort) {
       author_id: Number(id) || id,
       pagesize,
       page,
-      sort: sort === 'new' ? 2 : 1,
+      sort: sort === 'new' || sort === 'time' ? 2 : 1,
       area_code: 'all',
     },
   });
@@ -807,10 +812,10 @@ async function artistSongs(id, page, pagesize, sort) {
   for (const s of songs) {
     if (s.artists.length === 1 && !/^\d+$/.test(s.artists[0].id)) s.artists[0].id = me;
   }
-  return { songs, total: list.length };
+  return { songs, total: Number(r.json && r.json.total) || list.length };
 }
 
-async function artistAlbums(id, page, pagesize) {
+async function artistAlbumsPage(id, page, pagesize) {
   const r = await api('/kmr/v1/author/albums', {
     method: 'POST',
     router: 'openapi.kugou.com',
@@ -819,7 +824,30 @@ async function artistAlbums(id, page, pagesize) {
   });
   const data = (r.json && r.json.data) || [];
   const list = Array.isArray(data) ? data : data.list || data.info || [];
-  return list.map(toAlbum);
+  return { albums: list.map(toAlbum), total: Number(r.json && r.json.total) || list.length };
+}
+
+async function loadAllArtistAlbums(id) {
+  const pageSize = 50;
+  const first = await artistAlbumsPage(id, 1, pageSize);
+  const albums = first.albums.slice();
+  const total = first.total || albums.length;
+  if (first.albums.length > 0 && total > first.albums.length) {
+    const maxPage = Math.min(10, Math.ceil(total / pageSize));
+    const pages = [];
+    for (let p = 2; p <= maxPage; p++) pages.push(p);
+    const rest = await Promise.all(pages.map((p) => artistAlbumsPage(id, p, pageSize).catch(() => ({ albums: [] }))));
+    const seen = new Set(albums.map((a) => a.id));
+    for (const part of rest) {
+      for (const a of part.albums || []) {
+        if (a && a.id && !seen.has(a.id)) {
+          seen.add(a.id);
+          albums.push(a);
+        }
+      }
+    }
+  }
+  return albums;
 }
 
 async function listInfo(gid) {
@@ -1337,15 +1365,31 @@ async function rankSongs(rankId, page, pagesize) {
   return { songs: toTracks(data.songlist || []), total: Number(data.total || (data.songlist || []).length) };
 }
 
+const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
+const DAILY_CACHE_TTL = 5 * 60 * 1000;
+let dailySongsCache = { key: '', at: 0, value: null };
+
+function dailyPlaylistId() {
+  return 'daily-recommendations-' + new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 async function dailySongs() {
   const a = auth();
+  const cacheKey = String(a.userid || '') + '|' + dailyPlaylistId();
+  if (dailySongsCache.key === cacheKey && dailySongsCache.value && Date.now() - dailySongsCache.at < DAILY_CACHE_TTL) {
+    return dailySongsCache.value;
+  }
   const r = await api('/everyday_song_recommend', {
     method: 'POST',
     router: 'everydayrec.service.kugou.com',
     data: { platform: 'android', userid: Number(a.userid) || 0 },
   });
   const data = (r.json && r.json.data) || {};
-  return { tracks: toTracks(data.song_list || []), cover: img(data.cover_img_url, 600) };
+  const value = { tracks: toTracks(data.song_list || []), cover: img(data.cover_img_url, 600) };
+  if (value.tracks.length) {
+    dailySongsCache = { key: cacheKey, at: Date.now(), value };
+  }
+  return value;
 }
 
 async function myPlaylists() {
@@ -1966,6 +2010,7 @@ export async function signIn() {
 }
 
 export async function signOut() {
+  dailySongsCache = { key: '', at: 0, value: null };
   clearAuth();
 }
 
@@ -2010,6 +2055,7 @@ export async function home() {
             title: T('每日推荐'),
             subtitle: T('按你的口味挑的'),
             note: T('每天更新'),
+            playlist: dailyPlaylistId(),
             imageUrl: daily.cover,
             tracks: daily.tracks,
           }],
@@ -2167,7 +2213,7 @@ export async function album({ id }) {
   return { album: a, tracks };
 }
 
-export async function artist({ id }) {
+async function resolveAuthorId(id) {
   let authorId = String(id || '');
   if (!/^\d+$/.test(authorId)) {
     // 从歌名、歌手名拆出来的歌手只有名字没有 id，用搜索补一个。
@@ -2176,14 +2222,31 @@ export async function artist({ id }) {
     if (!hit) throw fail(T('找不到这个歌手'), 'unavailable');
     authorId = String(hit.AuthorId);
   }
+  return authorId;
+}
+
+export async function artist({ id }) {
+  const authorId = await resolveAuthorId(id);
   const [info, songs, albums] = await Promise.all([
     artistInfo(authorId),
-    artistSongs(authorId, 1, 100),
-    artistAlbums(authorId, 1, 30).catch(() => []),
+    artistSongsPage(authorId, 1, 50, 'hot'),
+    loadAllArtistAlbums(authorId).catch(() => []),
   ]);
   const base = toArtist(info);
   base.id = authorId;
   return { artist: base, tracks: songs.songs, albums, related: [] };
+}
+
+export async function artistSongs({ id, sort = 'hot', offset = 0, limit = 50 }) {
+  const authorId = await resolveAuthorId(id);
+  const pageSize = Math.min(100, Math.max(1, Number(limit) || 50));
+  const off = Math.max(0, Number(offset) || 0);
+  const page = Math.floor(off / pageSize) + 1;
+  const order = sort === 'time' || sort === 'new' ? 'new' : 'hot';
+  const res = await artistSongsPage(authorId, page, pageSize, order);
+  const total = Number(res.total || 0);
+  const more = res.songs.length > 0 && (total > 0 ? off + res.songs.length < total : res.songs.length >= pageSize);
+  return { tracks: res.songs, total, more };
 }
 
 export async function playlists() {
@@ -2193,6 +2256,22 @@ export async function playlists() {
 
 export async function playlist({ id }) {
   const pid = String(id || '');
+  if (DAILY_PLAYLIST.test(pid)) {
+    if (!loggedIn()) throw fail(T('请先登录酷狗账号'), 'signIn');
+    const daily = await dailySongs();
+    const cover = daily.cover || ((daily.tracks.find((t) => t.album && t.album.imageUrl) || {}).album || {}).imageUrl || '';
+    return {
+      id: pid,
+      name: T('每日推荐'),
+      subtitle: T('按你的口味挑的'),
+      description: T('每天更新'),
+      imageUrl: cover,
+      fixed: true,
+      mine: false,
+      trackCount: daily.tracks.length,
+      tracks: daily.tracks,
+    };
+  }
   if (pid.indexOf('rank:') === 0) {
     const rankId = pid.slice(5);
     const [ranks, songs] = await Promise.all([

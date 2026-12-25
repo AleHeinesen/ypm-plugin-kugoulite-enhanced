@@ -905,3 +905,103 @@ test('multi-artist Kugou playlist entries strip leading artist prefix for clean 
     globalThis.fetch = realFetch;
   }
 });
+
+test('daily recommendations expose a clickable playlist and load full track list', async () => {
+  setupHost({ token: 'tok', userid: '10001' }, {});
+  const realFetch = globalThis.fetch;
+  let dailyCalls = 0;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/everyday_song_recommend')) {
+        dailyCalls++;
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              cover_img_url: 'https://img.example.com/daily.jpg',
+              song_list: [
+                { hash: '44444444444444444444444444444444', songname: '日推一', author_name: '歌手甲', timelen: 200000 },
+                { hash: '55555555555555555555555555555555', songname: '日推二', author_name: '歌手乙', timelen: 210000 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/rank/list') || u.includes('/v2/special_recommend')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: {} }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?daily=' + Date.now());
+    const h = await mod.home();
+    const dailyMode = h.sections.find((s) => s.style === 'modes').modes[0];
+    assert.match(dailyMode.playlist, /^daily-recommendations-\d{4}-\d{2}-\d{2}$/);
+    const pl = await mod.playlist({ id: dailyMode.playlist });
+    assert.equal(pl.tracks.length, 2);
+    assert.equal(pl.tracks[0].name, '日推一');
+    assert.equal(pl.fixed, true);
+    assert.equal(dailyCalls, 1, 'daily playlist should reuse fresh home cache');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('artistSongs supports hot/time sorting and pagination; artist loads all album pages and classifies singles', async () => {
+  setupHost({ token: 'tok', userid: '10001' }, {});
+  const realFetch = globalThis.fetch;
+  const seenSorts = [];
+  const seenAlbumPages = [];
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      const body = opts && opts.body ? JSON.parse(opts.body) : {};
+      if (u.includes('/kmr/v3/author')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { author_id: 3520, author_name: '周杰伦' } }) };
+      }
+      if (u.includes('/kmr/v1/audio_group/author')) {
+        seenSorts.push({ sort: body.sort, page: body.page, pagesize: body.pagesize });
+        const prefix = body.sort === 2 ? '最新' : '热门';
+        const songs = Array.from({ length: body.pagesize }, (_, i) => ({
+          hash: String(body.sort * 1000 + body.page * 100 + i).padStart(32, '0'),
+          audio_name: `${prefix}-${body.page}-${i}`,
+          author_name: '周杰伦',
+          timelen: 180000,
+        }));
+        return { status: 200, text: async () => JSON.stringify({ status: 1, total: 120, data: songs }) };
+      }
+      if (u.includes('/kmr/v1/author/albums')) {
+        seenAlbumPages.push(body.page);
+        const count = body.page === 2 ? 15 : 50;
+        const data = Array.from({ length: count }, (_, i) => ({
+          album_id: body.page * 100 + i,
+          album_name: `Album ${body.page}-${i}`,
+          publish_date: '2024-01-01',
+          type: i === 0 && body.page === 1 ? '单曲专辑' : '录音室专辑',
+        }));
+        return { status: 200, text: async () => JSON.stringify({ status: 1, total: 65, data }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?artistall=' + Date.now());
+    const ar = await mod.artist({ id: '3520' });
+    assert.equal(ar.albums.length, 65);
+    assert.deepEqual(seenAlbumPages.sort(), [1, 2]);
+    assert.equal(ar.albums[0].kind, 'single');
+    assert.equal(ar.albums[1].kind, 'album');
+
+    const hotP1 = await mod.artistSongs({ id: '3520', sort: 'hot', offset: 0, limit: 50 });
+    assert.equal(hotP1.total, 120);
+    assert.equal(hotP1.more, true);
+    assert.equal(hotP1.tracks[0].name, '热门-1-0');
+
+    const newP2 = await mod.artistSongs({ id: '3520', sort: 'time', offset: 50, limit: 50 });
+    assert.equal(newP2.total, 120);
+    assert.equal(newP2.more, true);
+    assert.equal(newP2.tracks[0].name, '最新-2-0');
+    assert.ok(seenSorts.some((x) => x.sort === 2 && x.page === 2));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
