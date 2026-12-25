@@ -1058,3 +1058,58 @@ test('stream(hires) accepts quiet Hi-Res FLAC when /v5/url omits bitRate or bitr
     globalThis.fetch = realFetch;
   }
 });
+
+test('Kugou covers return full-res original URL and 3-tier images set', async () => {
+  setupHost({ token: 'tok', userid: '10001' }, {});
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/kmr/v2/albums')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              album_id: 15264742,
+              album_name: '夏恋慕',
+              sizable_cover: 'http://imge.kugou.com/stdmusic/{size}/20250101/20250101125602399565.jpg',
+              authors: [{ author_id: 645644, author_name: 'kobasolo', sizable_avatar: 'http://singerimg.kugou.com/uploadpic/softhead/{size}/20260319/20260319101233443.jpg' }],
+            }],
+          }),
+        };
+      }
+      if (u.includes('/v1/album_audio/lite')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              total: 1,
+              songs: [{
+                hash: '595C46C5496E57D9A94B2F5A9E86E1AE',
+                songname: '夏恋慕',
+                author_name: 'kobasolo',
+                timelen: 267937,
+                album_info: { id: 15264742, album_name: '夏恋慕', sizable_cover: 'http://imge.kugou.com/stdmusic/{size}/20250101/20250101125602399565.jpg' },
+              }],
+            },
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?hdcover=' + Date.now());
+    const al = await mod.album({ id: '15264742' });
+    assert.equal(al.album.imageUrl, 'https://imge.kugou.com/stdmusic/20250101/20250101125602399565.jpg');
+    assert.deepEqual(al.album.images, {
+      small: 'https://imge.kugou.com/stdmusic/240/20250101/20250101125602399565.jpg',
+      medium: 'https://imge.kugou.com/stdmusic/480/20250101/20250101125602399565.jpg',
+      large: 'https://imge.kugou.com/stdmusic/20250101/20250101125602399565.jpg',
+    });
+    assert.equal(al.album.artists[0].imageUrl, 'https://singerimg.kugou.com/uploadpic/softhead/20260319/20260319101233443.jpg');
+    assert.equal(al.tracks[0].album.imageUrl, 'https://imge.kugou.com/stdmusic/20250101/20250101125602399565.jpg');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

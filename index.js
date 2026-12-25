@@ -467,6 +467,34 @@ function img(url, size) {
   return s.replace('{size}', String(size || 400)).replace(/^http:/, 'https:');
 }
 
+// 酷狗 CDN（imge.kugou.com / singerimg.kugou.com）去掉 /{size}/ 可直取原图（最高 2048×2048+）。
+function imgOriginal(url) {
+  const s = url === undefined || url === null ? '' : String(url);
+  if (!s) return '';
+  const https = s.replace(/^http:/, 'https:');
+  if (/^https:\/\/(?:imge|singerimg)\.kugou\.com\//i.test(https)) {
+    return https
+      .replace('/{size}/', '/')
+      .replace(/(\/(?:stdmusic|uploadpic\/softhead|soft\/collection))\/\d+\/(\d{6,8}\/)/, '$1/$2');
+  }
+  return https.replace('{size}', '1000');
+}
+
+// 返回宿主支持的三档缩略图：列表用 240/480 省流秒开，详情页与正在播放大图直取原图。
+function imgSet(url) {
+  const s = url === undefined || url === null ? '' : String(url);
+  if (!s) return undefined;
+  const large = imgOriginal(s);
+  if (!large) return undefined;
+  if (s.includes('{size}') || /^https?:\/\/(?:imge|singerimg)\.kugou\.com\/(?:stdmusic|uploadpic\/softhead|soft\/collection)\//i.test(s)) {
+    const sized = (px) => s.includes('{size}')
+      ? img(s, px)
+      : s.replace(/^http:/, 'https:').replace(/(\/(?:stdmusic|uploadpic\/softhead|soft\/collection))(?:\/\d+)?\/(\d{6,8}\/)/, `$1/${px}/$2`);
+    return { small: sized(240), medium: sized(480), large };
+  }
+  return undefined;
+}
+
 // ── 数据归一：酷狗各接口的曲目字段完全不一样，这里统一 ─────
 function trackArtists(raw) {
   const out = [];
@@ -475,7 +503,7 @@ function trackArtists(raw) {
     if (!n) return;
     if (out.some((a) => a.name === n)) return;
     const aid = String(id === undefined || id === null ? '' : id);
-    out.push({ id: aid && aid !== '0' ? aid : n, name: n, imageUrl: img(image, 240) });
+    out.push({ id: aid && aid !== '0' ? aid : n, name: n, imageUrl: imgOriginal(image), images: imgSet(image) });
   };
   for (const a of raw.authors || []) add(a.author_id, a.author_name, a.sizable_avatar);
   if (!out.length) for (const a of raw.singerinfo || []) add(a.id || a.singerid, a.name || a.singername, a.avatar);
@@ -602,7 +630,7 @@ function toTrack(raw) {
     id: trackId(hash, albumId, audioId, duration),
     name,
     artists,
-    album: { id: String(albumId || ''), name: albumName, imageUrl: img(albumCover, 400) },
+    album: { id: String(albumId || ''), name: albumName, imageUrl: imgOriginal(albumCover), images: imgSet(albumCover) },
     duration,
     url: 'https://www.kugou.com/song/#hash=' + hash + '&album_id=' + albumId,
     added,
@@ -642,7 +670,7 @@ function toAlbum(raw) {
   const cover = pick(raw, 'sizable_cover', 'cover', 'img', 'Image', 'album_cover') || pick(raw.album_info || {}, 'cover');
   const artists = [];
   for (const a of raw.authors || []) {
-    artists.push({ id: String(a.author_id || a.author_name), name: String(a.author_name || ''), imageUrl: img(a.sizable_avatar, 240) });
+    artists.push({ id: String(a.author_id || a.author_name), name: String(a.author_name || ''), imageUrl: imgOriginal(a.sizable_avatar), images: imgSet(a.sizable_avatar) });
   }
   // 搜索回来的专辑里 singerid 恒为 "0"，这时用名字当 id，点进歌手页会走名字搜索。
   if (!artists.length && raw.singer) {
@@ -658,7 +686,8 @@ function toAlbum(raw) {
   const out = {
     id: String(id === undefined ? '' : id),
     name: String(pick(raw, 'album_name', 'AlbumName', 'albumname', 'name') || ''),
-    imageUrl: img(cover, 400),
+    imageUrl: imgOriginal(cover),
+    images: imgSet(cover),
     artists,
     released: String(pick(raw, 'publish_date', 'publish_time', 'PublishDate') || ''),
     trackCount: Number(pick(raw, 'songcount', 'song_count', 'track_count') || 0),
@@ -671,10 +700,12 @@ function toAlbum(raw) {
 
 function toArtist(raw) {
   const id = pick(raw, 'author_id', 'AuthorId', 'singerid', 'id');
+  const avatar = pick(raw, 'sizable_avatar', 'Avatar', 'img', 'avatar');
   const out = {
     id: String(id === undefined ? '' : id),
     name: String(pick(raw, 'author_name', 'AuthorName', 'SingerName', 'name') || ''),
-    imageUrl: img(pick(raw, 'sizable_avatar', 'Avatar', 'img', 'avatar'), 240),
+    imageUrl: imgOriginal(avatar),
+    images: imgSet(avatar),
     following: false,
   };
   const desc = kugouIntroText(raw);
@@ -687,10 +718,12 @@ function toPlaylist(raw) {
   const listid = pick(raw, 'listid', 'list_create_listid', 'specialid');
   const userid = pick(raw, 'list_create_userid', 'suid', 'userid') || auth().userid;
   const id = gid || ('collection_3_' + userid + '_' + (listid === undefined ? 0 : listid) + '_0');
+  const cover = pick(raw, 'pic', 'img', 'cover', 'sizable_cover');
   return {
     id,
     name: String(pick(raw, 'name', 'specialname', 'listname', 'title') || ''),
-    imageUrl: img(pick(raw, 'pic', 'img', 'cover', 'sizable_cover'), 400),
+    imageUrl: imgOriginal(cover),
+    images: imgSet(cover),
     description: String(pick(raw, 'intro', 'description') || ''),
     owner: String(pick(raw, 'list_create_username', 'nickname', 'singername') || ''),
     subtitle: '',
