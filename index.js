@@ -2970,6 +2970,28 @@ export async function trackStats({ id }) {
   }
   return { likes, comments: cmtCount };
 }
+
+export async function chorus({ id }) {
+  const t = parseId(id);
+  if (!t.hash) return [];
+  const data = JSON.stringify([{ hash: t.hash }]);
+  const res = await httpJson(
+    'https://expendablekmrcdn.kugou.com/v1/audio_climax/audio?data=' + encodeURIComponent(data),
+  );
+  const rows = (res && Array.isArray(res.data)) ? res.data : [];
+  const out = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const startTime = Number(row.start_time || 0);
+    let endTime = Number(row.end_time || 0);
+    const len = Number(row.timelength || 0);
+    if (endTime <= startTime && len > 0) endTime = startTime + len;
+    if (startTime > 0 || endTime > 0) {
+      out.push({ startTime, endTime: endTime > startTime ? endTime : 0 });
+    }
+  }
+  return out;
+}
 // ── 写操作：云歌单那一族 ───────────────────────────────────
 // 这一族接口的参数要 RSA 加密（p）、请求体要 AES-CBC 加密，所以走 cloudCall。
 const CLOUD_ROUTER = 'cloudlist.service.kugou.com';

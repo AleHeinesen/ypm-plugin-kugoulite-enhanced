@@ -1188,3 +1188,29 @@ test('tracks blocked only on Kugou Lite (old_hide / appid=3116) are unblocked vi
     globalThis.fetch = realFetch;
   }
 });
+
+test('chorus() parses Kugou audio_climax timestamps', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  const h = 'b3a52a7a958bf0aed0ebfba2e9a818b7';
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v1/audio_climax/audio')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{ start_time: '84170', end_time: '142170', timelength: '58000', hash: h.toUpperCase() }],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?chorus=' + Date.now());
+    const segs = await mod.chorus({ id: h + '|0|0|269' });
+    assert.deepEqual(segs, [{ startTime: 84170, endTime: 142170 }]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
