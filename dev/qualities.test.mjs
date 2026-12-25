@@ -666,3 +666,71 @@ test('comments() parses hot/new Kugou comments with replyCount/previews, comment
     globalThis.fetch = realFetch;
   }
 });
+
+test('comments advance pages via cursor even on short pages, and albumComments/albumCommentReplies use album code', async () => {
+  setupHost({});
+  const realFetch = globalThis.fetch;
+  const seenUrls = [];
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes('r/v1/rank/topliked') && u.includes('94f1792ced1df89aa68a7939eaf2efca')) {
+        const parsed = new URL(u);
+        const p = Number(parsed.searchParams.get('p'));
+        assert.equal(parsed.searchParams.get('childrenid'), '960327');
+        if (p === 1) {
+          return {
+            status: 200,
+            text: async () => JSON.stringify({
+              err_code: 0,
+              count: 1802,
+              list: [{ id: 'al1', user_name: '乐迷A', content: '专辑热评1', addtimestamp: 1700000000, like: { likenum: 100 }, reply_num: 3 }],
+            }),
+          };
+        }
+        assert.equal(p, 2);
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            err_code: 0,
+            count: 1802,
+            list: [{ id: 'al2', user_name: '乐迷B', content: '专辑热评2', addtimestamp: 1700000001, like: { likenum: 50 }, reply_num: 0 }],
+          }),
+        };
+      }
+      if (u.includes('/mcomment/v1/hot_replylist')) {
+        const parsed = new URL(u);
+        assert.equal(parsed.searchParams.get('code'), '94f1792ced1df89aa68a7939eaf2efca');
+        assert.equal(parsed.searchParams.get('childrenid'), '960327');
+        assert.equal(parsed.searchParams.get('tid'), 'al1');
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            err_code: 0,
+            comments_num: 3,
+            list: [{ id: 'alr1', user_name: '回复者', content: '专辑楼中楼', addtimestamp: 1700000002, like: { likenum: 5 } }],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?alcmt=' + Date.now());
+    const p1 = await mod.albumComments({ id: '960327', sort: 'hot', offset: 0 });
+    assert.equal(p1.total, 1802);
+    assert.equal(p1.more, true);
+    assert.equal(p1.cursor, 'p2');
+    assert.equal(p1.comments[0].replyCount, 3);
+
+    const p2 = await mod.albumComments({ id: '960327', sort: 'hot', offset: 1, cursor: p1.cursor });
+    assert.equal(p2.comments[0].id, 'al2');
+    assert.equal(p2.cursor, 'p3');
+
+    const floor = await mod.albumCommentReplies({ id: '960327', commentId: 'al1', offset: 0 });
+    assert.equal(floor.total, 3);
+    assert.equal(floor.comments[0].text, '专辑楼中楼');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -2299,7 +2299,15 @@ export async function lyrics({ id }) {
 }
 
 const KUGOU_COMMENT_CODE = 'fc4be23b4e972707f36b8a828a93ba8a';
+const KUGOU_ALBUM_COMMENT_CODE = '94f1792ced1df89aa68a7939eaf2efca';
 const COMMENT_PAGE_SIZE = 20;
+
+function parseKugouPage(cursor, offset) {
+  const m = /^p(\d+)$/.exec(String(cursor || '').trim());
+  if (m) return Math.max(1, Number(m[1]) || 1);
+  const off = Math.max(0, Math.floor(Number(offset || 0)));
+  return Math.floor(off / COMMENT_PAGE_SIZE) + 1;
+}
 
 function parseKugouTime(c) {
   const ts = Number(c && c.addtimestamp);
@@ -2366,22 +2374,17 @@ function mapKugouComment(c, defaultContext) {
   return out;
 }
 
-export async function comments({ id, sort, offset }) {
-  const t = parseId(id);
-  if (!t.hash) return { comments: [], total: 0, more: false, sorts: ['hot', 'new'] };
+async function fetchKugouComments(code, extraQuery, defaultCtxFallback, { sort, offset, cursor }) {
   const off = Math.max(0, Math.floor(Number(offset || 0)));
-  const page = Math.floor(off / COMMENT_PAGE_SIZE) + 1;
+  const page = parseKugouPage(cursor, off);
   const hot = String(sort || 'hot') !== 'new';
-  const baseParams = 'code=' + KUGOU_COMMENT_CODE +
-    '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' +
-    '&extdata=' + encodeURIComponent(t.hash) +
-    (t.audioId > 0 ? '&mixsongid=' + t.audioId : '');
+  const baseParams = 'code=' + code + '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' + extraQuery;
   const url = hot
     ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
     : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
   const j = await httpJson(url);
-  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false, sorts: ['hot', 'new'] };
-  const defaultCtx = String(j.childrenid || '');
+  if (!j || typeof j !== 'object') return { comments: [], total: 0, more: false, cursor: '', sorts: ['hot', 'new'] };
+  const defaultCtx = String(j.childrenid || defaultCtxFallback || '');
   const raw = Array.isArray(j.list) ? j.list : [];
   const items = [];
   for (const c of raw) {
@@ -2389,26 +2392,23 @@ export async function comments({ id, sort, offset }) {
     if (mapped) items.push(mapped);
   }
   const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
-  const more = raw.length >= COMMENT_PAGE_SIZE && (total === 0 || off + raw.length < total);
-  return { comments: items, total, more, sorts: ['hot', 'new'] };
+  const more = raw.length > 0 && (total > 0 ? off + raw.length < total : raw.length >= COMMENT_PAGE_SIZE);
+  return { comments: items, total, more, cursor: more ? 'p' + (page + 1) : '', sorts: ['hot', 'new'] };
 }
 
-export async function commentReplies({ id, commentId, offset, context }) {
-  const t = parseId(id);
-  const tid = String(commentId || '').trim();
-  const childrenid = String(context || t.audioId || '').trim();
-  if (!tid || !childrenid) return { comments: [], total: 0, more: false };
+async function fetchKugouCommentReplies(code, childrenid, tid, mixsongid, { offset, cursor }) {
+  if (!tid || !childrenid) return { comments: [], total: 0, more: false, cursor: '' };
   const off = Math.max(0, Math.floor(Number(offset || 0)));
-  const page = Math.floor(off / COMMENT_PAGE_SIZE) + 1;
+  const page = parseKugouPage(cursor, off);
   const params = {
-    code: KUGOU_COMMENT_CODE,
+    code,
     childrenid,
     tid,
     p: page,
     pagesize: COMMENT_PAGE_SIZE,
     need_show_image: 1,
   };
-  if (t.audioId > 0) params.mixsongid = t.audioId;
+  if (mixsongid > 0) params.mixsongid = mixsongid;
   const r = await api('/mcomment/v1/hot_replylist', { method: 'POST', params });
   const j = (r && r.json) || {};
   const raw = Array.isArray(j.list) ? j.list : [];
@@ -2418,8 +2418,35 @@ export async function commentReplies({ id, commentId, offset, context }) {
     if (mapped) items.push(mapped);
   }
   const total = Math.max(items.length, Number(j.comments_num || j.count || 0) || 0);
-  const more = raw.length >= COMMENT_PAGE_SIZE && off + raw.length < total;
-  return { comments: items, total, more };
+  const more = raw.length > 0 && off + raw.length < total;
+  return { comments: items, total, more, cursor: more ? 'p' + (page + 1) : '' };
+}
+
+export async function comments({ id, sort, offset, cursor }) {
+  const t = parseId(id);
+  if (!t.hash) return { comments: [], total: 0, more: false, cursor: '', sorts: ['hot', 'new'] };
+  const extra = '&extdata=' + encodeURIComponent(t.hash) + (t.audioId > 0 ? '&mixsongid=' + t.audioId : '');
+  return fetchKugouComments(KUGOU_COMMENT_CODE, extra, '', { sort, offset, cursor });
+}
+
+export async function commentReplies({ id, commentId, offset, cursor, context }) {
+  const t = parseId(id);
+  const tid = String(commentId || '').trim();
+  const childrenid = String(context || t.audioId || '').trim();
+  return fetchKugouCommentReplies(KUGOU_COMMENT_CODE, childrenid, tid, t.audioId, { offset, cursor });
+}
+
+export async function albumComments({ id, sort, offset, cursor }) {
+  const albumId = String(id || '').trim();
+  if (!albumId) return { comments: [], total: 0, more: false, cursor: '', sorts: ['hot', 'new'] };
+  return fetchKugouComments(KUGOU_ALBUM_COMMENT_CODE, '&childrenid=' + encodeURIComponent(albumId), albumId, { sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id, commentId, offset, cursor, context }) {
+  const albumId = String(id || '').trim();
+  const tid = String(commentId || '').trim();
+  const childrenid = String(context || albumId).trim();
+  return fetchKugouCommentReplies(KUGOU_ALBUM_COMMENT_CODE, childrenid, tid, 0, { offset, cursor });
 }
 
 export async function trackStats({ id }) {

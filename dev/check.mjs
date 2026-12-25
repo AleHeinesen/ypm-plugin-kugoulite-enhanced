@@ -90,7 +90,7 @@ const KNOWN = new Set([
   'album', 'artist', 'playlists', 'playlist', 'savePlaylist', 'createPlaylist', 'renamePlaylist',
   'deletePlaylist', 'addToPlaylist', 'removeFromPlaylist', 'movePlaylistTrack',
   'stream', 'qualities', 'lyrics', 'similar', 'station', 'dislike',
-  'comments', 'commentReplies', 'postComment', 'likeComment', 'trackStats', 'trackMenu', 'menuAction',
+  'comments', 'commentReplies', 'albumComments', 'albumCommentReplies', 'postComment', 'likeComment', 'trackStats', 'trackMenu', 'menuAction',
 ]);
 
 const src = fs.readFileSync(ENTRY, 'utf8');
