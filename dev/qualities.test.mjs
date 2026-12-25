@@ -854,3 +854,54 @@ test('hot comments fall back to getCommentWithLike when topliked returns empty',
     globalThis.fetch = realFetch;
   }
 });
+
+test('multi-artist Kugou playlist entries strip leading artist prefix for clean titles', async () => {
+  const hash1 = '22222222222222222222222222222222';
+  const hash2 = '33333333333333333333333333333333';
+  setupHost({ token: 'tok', userid: '10001' }, {});
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: '暖暖', count: 2 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 2,
+              songs: [
+                {
+                  hash: hash1.toUpperCase(),
+                  name: '无限暖暖、FoldEcho - 亿万如此的星',
+                  singerinfo: [{ id: 1, name: '无限暖暖' }, { id: 2, name: 'FoldEcho' }],
+                  timelen: 157000,
+                },
+                {
+                  hash: hash2.toUpperCase(),
+                  name: 'River - Acoustic Version',
+                  singerinfo: [{ id: 3, name: 'John' }],
+                  timelen: 180000,
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?clean=' + Date.now());
+    const pl = await mod.playlist({ id: 'collection_3_10001_5_0' });
+    assert.equal(pl.tracks.length, 2);
+    assert.equal(pl.tracks[0].name, '亿万如此的星');
+    assert.equal(pl.tracks[1].name, 'River - Acoustic Version');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

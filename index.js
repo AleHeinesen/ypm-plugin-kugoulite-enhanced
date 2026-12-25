@@ -514,6 +514,39 @@ function parseId(id) {
 // 记住 hash → 曲名，收藏时要回传给酷狗，不然「我喜欢」里是空标题。
 const TRACK_META = new Map();
 
+function normArtistPart(s) {
+  return String(s || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function splitArtistParts(s) {
+  return String(s || '')
+    .split(/\s*(?:\/|、|,|，|&|;|；|\+|×|\bfeat\.?\b|\bft\.?\b)\s*/i)
+    .map(normArtistPart)
+    .filter(Boolean);
+}
+
+function stripArtistPrefixFromTitle(name, artists) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed || !Array.isArray(artists) || !artists.length) return trimmed;
+  const credited = new Set();
+  for (const a of artists) {
+    for (const part of splitArtistParts(a && a.name)) credited.add(part);
+  }
+  if (!credited.size) return trimmed;
+  for (const sep of [' - ', ' — ', ' – ']) {
+    const cut = trimmed.indexOf(sep);
+    if (cut <= 0) continue;
+    const left = trimmed.slice(0, cut).trim();
+    const right = trimmed.slice(cut + sep.length).trim();
+    if (!right) continue;
+    const leftParts = splitArtistParts(left);
+    if (leftParts.length > 0 && leftParts.every((p) => credited.has(p))) {
+      return right;
+    }
+  }
+  return trimmed;
+}
+
 function toTrack(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const info = raw.audio_info || {};
@@ -534,13 +567,12 @@ function toTrack(raw) {
     '',
   ).trim();
   if (!name) return null;
-  // 「我喜欢」和别人的歌单里，条目只有 name 字段，而且是「歌手 - 歌名」整串
+  // 「我喜欢」和别人的歌单里，条目只有 name 字段，而且是「歌手1、歌手2 - 歌名」整串
   // （搜索/专辑接口才有单给曲名的 songname）。不剥掉的话界面上歌手会显示两遍。
   let artists = trackArtists(raw);
-  const first = artists.length ? String(artists[0].name || '') : '';
-  if (first && name.startsWith(first + ' - ')) {
-    name = name.slice(first.length + 3).trim();
-  } else if (!artists.length) {
+  if (artists.length) {
+    name = stripArtistPrefixFromTitle(name, artists);
+  } else {
     // 少数老条目连歌手都给不出来，只剩「歌手 - 歌名」这一串。拆开当歌手用，
     // 总比界面上一条歌手都没有好。
     const cut = name.indexOf(' - ');
