@@ -1309,6 +1309,9 @@ async function tracksFromListPage(gid, raw, cloudPromise) {
       }
     }
   }
+  if (out.some((t) => t && t.unavailable)) {
+    await recheckMainAppAvailability(out);
+  }
   if (out.some((t) => t && t.unavailable)) attachNeteaseFallbacks(out);
   return out;
 }
@@ -1559,6 +1562,94 @@ function rememberTierHashes(baseHash, priv) {
   return null;
 }
 
+const MAIN_APPID = 1005;
+
+function privilegeBlocked(priv) {
+  if (!priv || typeof priv !== 'object') return true;
+  if (Number(priv.privilege) === 5 || Number(priv.old_hide) === 1) return true;
+  const goods = Array.isArray(priv.relate_goods) ? priv.relate_goods : [];
+  if (goods.length > 0 && goods.every((g) => Number(g && g.privilege) === 5)) return true;
+  return false;
+}
+
+function mainAppAllows(priv) {
+  if (!priv || typeof priv !== 'object') return false;
+  if (Number(priv.status) === 1 && Number(priv.privilege) !== 5) return true;
+  const goods = Array.isArray(priv.relate_goods) ? priv.relate_goods : [];
+  return goods.some((g) => g && Number(g.privilege) !== 5);
+}
+
+// 酷狗概念版（appid=3116）会对部分老曲目返回 old_hide=1 / privilege=5，
+// 但主版客户端（appid=1005）与老 tracker（appid=1000）仍可正常播放。
+// 这里用主版 appid=1005 批量复核被概念版误拦的曲目。
+async function fetchMainAppPrivileges(items) {
+  const result = new Map();
+  const list = (items || []).filter((it) => it && it.hash);
+  if (!list.length) return result;
+  for (let i = 0; i < list.length; i += 100) {
+    const chunk = list.slice(i, i + 100);
+    const resource = chunk.map((it) => ({
+      album_audio_id: 0,
+      album_id: String(Number(it.albumId) || 0),
+      hash: String(it.hash).toLowerCase(),
+      id: 0,
+      name: '',
+      page_id: 0,
+      type: 'audio',
+    }));
+    try {
+      const res = await fetch('https://gateway.kugou.com/v2/get_res_privilege/lite', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-router': 'media.store.kugou.com',
+          'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRMV2-wifi',
+        },
+        body: JSON.stringify({
+          appid: MAIN_APPID,
+          area_code: '1',
+          behavior: 'play',
+          clientver: '11083',
+          need_hash_offset: 1,
+          relate: 1,
+          resource,
+          support_verify: 1,
+          userid: String(Number(auth().userid) || 0),
+          vip: isVip() ? 1 : 0,
+        }),
+      });
+      if (!res || res.status < 200 || res.status >= 300) continue;
+      const body = JSON.parse(await res.text());
+      const data = (body && body.data) || [];
+      if (!Array.isArray(data)) continue;
+      for (const item of data) {
+        const h = String((item && item.hash) || '').toLowerCase();
+        if (h) result.set(h, item);
+      }
+    } catch (e) { /* 复核失败时保持原状态，不影响列表加载 */ }
+  }
+  return result;
+}
+
+async function recheckMainAppAvailability(tracks) {
+  const candidates = [];
+  for (const t of tracks || []) {
+    if (!t || !t.unavailable) continue;
+    const p = parseId(t.id);
+    if (!p.hash) continue;
+    candidates.push({ track: t, hash: p.hash, albumId: p.albumId });
+  }
+  if (!candidates.length) return;
+  const map = await fetchMainAppPrivileges(candidates);
+  for (const c of candidates) {
+    const item = map.get(c.hash);
+    if (mainAppAllows(item)) {
+      delete c.track.unavailable;
+      rememberTierHashes(c.hash, item);
+    }
+  }
+}
+
 async function fetchKugouPrivilege(hash, albumId) {
   const r = await api('/v1/get_res_privilege', {
     method: 'POST',
@@ -1585,7 +1676,14 @@ async function fetchKugouPrivilege(hash, albumId) {
     },
   });
   const data = (r.json && r.json.data) || [];
-  const priv = Array.isArray(data) ? (data[0] || null) : data;
+  let priv = Array.isArray(data) ? (data[0] || null) : data;
+  if (privilegeBlocked(priv)) {
+    const mainMap = await fetchMainAppPrivileges([{ hash, albumId }]);
+    const main = mainMap.get(String(hash || '').toLowerCase());
+    if (mainAppAllows(main)) {
+      priv = main;
+    }
+  }
   rememberTierHashes(hash, priv);
   return priv;
 }
@@ -2223,6 +2321,9 @@ export async function search({ query, kind, offset }) {
   }
   const r = await searchSongs(q, page, PAGE);
   const tracks = toTracks(r.lists);
+  if (tracks.some((t) => t && t.unavailable)) {
+    await recheckMainAppAvailability(tracks);
+  }
   return { tracks, more: off + tracks.length < r.total || tracks.length >= PAGE };
 }
 
@@ -2273,6 +2374,9 @@ export async function album({ id }) {
       total = part.total || total;
       if (part.songs.length) tracks.push(...part.songs);
     }
+  }
+  if (tracks.some((t) => t && t.unavailable)) {
+    await recheckMainAppAvailability(tracks);
   }
   const a = toAlbum(info);
   a.id = String(id);

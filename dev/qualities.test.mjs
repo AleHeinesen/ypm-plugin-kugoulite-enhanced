@@ -1113,3 +1113,78 @@ test('Kugou covers return full-res original URL and 3-tier images set', async ()
     globalThis.fetch = realFetch;
   }
 });
+
+test('tracks blocked only on Kugou Lite (old_hide / appid=3116) are unblocked via main-app appid=1005 privilege check', async () => {
+  setupHost({ token: 'tok', userid: '10001' });
+  const realFetch = globalThis.fetch;
+  const h = 'bb76507dfb556a7e3203a45a0ed1393d';
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/v2/search/song')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              total: 1,
+              lists: [
+                { SongName: '手紙~拝啓 十五の君へ~', SingerName: '大谷幸', AlbumID: 575543, FileHash: h, Duration: 197, Privilege: 5 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v1/get_res_privilege')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              hash: h.toUpperCase(),
+              privilege: 5,
+              status: 0,
+              old_hide: 1,
+              relate_goods: [
+                { quality: '128', privilege: 5, hash: h.toUpperCase(), info: { bitrate: 128, filesize: 3148748, extname: 'mp3' } },
+                { quality: '320', privilege: 5, hash: '8EC0EF66F525B239F869B043A1E2AAE4', info: { bitrate: 320, filesize: 7871000, extname: 'mp3' } },
+              ],
+            }],
+          }),
+        };
+      }
+      if (u.includes('/v2/get_res_privilege/lite')) {
+        const body = JSON.parse(init.body || '{}');
+        assert.equal(body.appid, 1005);
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              hash: h.toUpperCase(),
+              privilege: 0,
+              status: 1,
+              old_hide: 0,
+              relate_goods: [
+                { quality: '128', privilege: 0, hash: h.toUpperCase(), info: { bitrate: 128, filesize: 3148748, extname: 'mp3' } },
+                { quality: '320', privilege: 0, hash: '8EC0EF66F525B239F869B043A1E2AAE4', info: { bitrate: 320, filesize: 7871000, extname: 'mp3' } },
+              ],
+            }],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?oldhide=' + Date.now());
+    const res = await mod.search({ query: '手紙', kind: 'tracks', offset: 0 });
+    assert.equal(res.tracks.length, 1);
+    assert.equal(res.tracks[0].unavailable, undefined);
+
+    const qs = await mod.qualities({ id: h + '|575543|28367309|197' });
+    assert.equal(qs.find((x) => x.id === 'standard').available, true);
+    assert.equal(qs.find((x) => x.id === 'high').available, true);
+    assert.equal(qs.find((x) => x.id === 'lossless').available, false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
