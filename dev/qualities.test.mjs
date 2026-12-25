@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+const realSetTimeout = globalThis.setTimeout;
+const sleep = (ms) => new Promise((r) => realSetTimeout(r, ms));
+
 // Prevent index.js top-level auto-checkin timers from keeping Node alive.
 for (const name of ['setTimeout', 'setInterval']) {
   const orig = globalThis[name];
@@ -316,31 +319,38 @@ test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and up
     };
 
     const mod = await import('../index.js?nefb=' + Date.now());
+    const t0 = Date.now();
     const pl = await mod.playlist({ id: 'collection_3_10001_2_0' });
+    const elapsed = Date.now() - t0;
     assert.equal(pl.tracks.length, 2);
-    // Only the uncached track should trigger search; both covers should be fetched in 1 detail batch.
+    // Playlist returns immediately without waiting for NetEase search; cached legacy entry is already attached.
+    assert.ok(elapsed < 1000);
+    assert.equal(pl.tracks[1].unavailable, undefined);
+    assert.deepEqual(pl.tracks[1].fallback, { source: 'netease', id: '186001' });
+
+    // Wait briefly for the background 6-concurrency fallback worker to finish matching + fetching details.
+    for (let i = 0; i < 40 && (detailCalls < 1 || !storage.neteaseFallback[hashNew]?.albumId); i++) {
+      await sleep(10);
+    }
     assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
     assert.equal(detailCalls, 1);
 
-    const [t1, t2] = pl.tracks;
+    // Second load reuses all cached fallbacks, covers, and albumIds with zero extra NetEase requests.
+    const pl2 = await mod.playlist({ id: 'collection_3_10001_2_0' });
+    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
+    assert.equal(detailCalls, 1);
+    const [t1, t2] = pl2.tracks;
     assert.equal(t1.unavailable, undefined);
     assert.deepEqual(t1.fallback, { source: 'netease', id: '186016' });
     assert.equal(t1.album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
     assert.equal(t1.album.name, '叶惠美');
+    assert.equal(t1.album.id, '18905');
 
     assert.equal(t2.unavailable, undefined);
     assert.deepEqual(t2.fallback, { source: 'netease', id: '186001' });
     assert.equal(t2.album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
     assert.equal(t2.album.name, '七里香');
-
-    // Second load must reuse cached covers with zero extra NetEase requests.
-    const pl2 = await mod.playlist({ id: 'collection_3_10001_2_0' });
-    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
-    assert.equal(detailCalls, 1);
-    assert.equal(pl2.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
-    assert.equal(pl2.tracks[0].album.id, '18905');
-    assert.equal(pl2.tracks[1].album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
-    assert.equal(pl2.tracks[1].album.id, '18907');
+    assert.equal(t2.album.id, '18907');
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -730,6 +740,76 @@ test('comments advance pages via cursor even on short pages, and albumComments/a
     const floor = await mod.albumCommentReplies({ id: '960327', commentId: 'al1', offset: 0 });
     assert.equal(floor.total, 3);
     assert.equal(floor.comments[0].text, '专辑楼中楼');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('playlist does not block on slow NetEase fallback searches and album fetches info + pages in parallel', async () => {
+  const hashSlow = 'dddddddddddddddddddddddddddddddd';
+  const storage = { token: 'tok', userid: '10001', neteaseFallback: {} };
+  setupHost(storage, { neteaseFallback: 'true' });
+  const realFetch = globalThis.fetch;
+  let maxAlbumInFlight = 0;
+  let curAlbumInFlight = 0;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: 'Fast List', count: 1 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 1,
+              songs: [{ hash: hashSlow.toUpperCase(), name: '歌手 - 慢搜歌', privilege: 5, timelen: 200000 }],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      if (u.includes('music.163.com/api/search/get/web')) {
+        await sleep(250);
+        return { status: 200, json: async () => ({ result: { songs: [] } }) };
+      }
+      if (u.includes('/kmr/v2/albums') || u.includes('/v1/album_audio/lite')) {
+        curAlbumInFlight++;
+        maxAlbumInFlight = Math.max(maxAlbumInFlight, curAlbumInFlight);
+        await sleep(30);
+        curAlbumInFlight--;
+        if (u.includes('/kmr/v2/albums')) {
+          return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ album_id: 1, album_name: '大专辑' }] }) };
+        }
+        const body = JSON.parse(opts.body || '{}');
+        const page = Number(body.page || 1);
+        const songs = Array.from({ length: page === 3 ? 20 : 50 }, (_, i) => ({
+          hash: String(page * 100 + i).padStart(32, '0'),
+          songname: 'Track ' + page + '-' + i,
+          author_name: 'Artist',
+          timelen: 180000,
+        }));
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { total: 120, songs } }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?fast=' + Date.now());
+    const t0 = Date.now();
+    const pl = await mod.playlist({ id: 'collection_3_10001_9_0' });
+    const dt = Date.now() - t0;
+    assert.equal(pl.tracks.length, 1);
+    assert.ok(dt < 150, `playlist blocked for ${dt}ms on NetEase search`);
+
+    const al = await mod.album({ id: '1' });
+    assert.equal(al.tracks.length, 120);
+    assert.ok(maxAlbumInFlight >= 2, `expected parallel album requests, max in-flight=${maxAlbumInFlight}`);
+    // Wait for background search to settle so node test runner exits cleanly without dangling timers.
+    await sleep(550);
   } finally {
     globalThis.fetch = realFetch;
   }

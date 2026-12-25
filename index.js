@@ -793,29 +793,39 @@ async function cloudListMeta(gid) {
   const listid = listIdOf(key);
   const a = auth();
   if (listid && a.token) {
-    let filled = false;
-    for (const type of [0, 1]) {
-      for (let page = 1; page <= 20; page++) {
-        let r;
-        try {
-          r = await api('/v4/get_list_all_file_v3', {
-            method: 'POST',
-            router: CLOUD_ROUTER,
-            data: {
-              listid, userid: Number(a.userid) || 0, type, page, pagesize: TRACK_PAGE,
-              area_code: 1, allplatform: 1, show_cover: 1, token: a.token,
-            },
-          });
-        } catch (e) { break; }
-        const data = (r.json && r.json.data) || {};
-        const info = data.info || [];
-        if (!info.length) break;
-        filled = true;
-        for (const row of info) if (row && row.fileid) map.set(Number(row.fileid), row);
-        const total = Number(data.count || 0);
-        if (info.length < TRACK_PAGE || (total && map.size >= total)) break;
+    const fetchPage = async (type, page) => {
+      try {
+        const r = await api('/v4/get_list_all_file_v3', {
+          method: 'POST',
+          router: CLOUD_ROUTER,
+          data: {
+            listid, userid: Number(a.userid) || 0, type, page, pagesize: TRACK_PAGE,
+            area_code: 1, allplatform: 1, show_cover: 1, token: a.token,
+          },
+        });
+        return (r.json && r.json.data) || {};
+      } catch (e) {
+        return {};
       }
-      if (filled) break;
+    };
+    for (const type of [0, 1]) {
+      const first = await fetchPage(type, 1);
+      const info = first.info || [];
+      if (!info.length) continue;
+      for (const row of info) if (row && row.fileid) map.set(Number(row.fileid), row);
+      const total = Number(first.count || 0);
+      if (info.length >= TRACK_PAGE && total > info.length) {
+        const maxPage = Math.min(20, Math.ceil(total / TRACK_PAGE));
+        const pages = [];
+        for (let p = 2; p <= maxPage; p++) pages.push(p);
+        const rest = await Promise.all(pages.map((p) => fetchPage(type, p)));
+        for (const data of rest) {
+          for (const row of data.info || []) {
+            if (row && row.fileid) map.set(Number(row.fileid), row);
+          }
+        }
+      }
+      break;
     }
   }
   cloudListMetaCache.set(key, { at: Date.now(), map });
@@ -966,64 +976,126 @@ function markNeteaseFallback(t, hit) {
   }
 }
 
-async function attachNeteaseFallbacks(tracks) {
+const FALLBACK_CONCURRENCY = 6;
+const fallbackInFlight = new Set();
+
+function runNeteaseFallbackBackground(needSearch, needCover) {
+  const searchList = [];
+  for (const item of needSearch) {
+    if (fallbackInFlight.has('s:' + item.hash)) continue;
+    fallbackInFlight.add('s:' + item.hash);
+    searchList.push(item);
+  }
+  const coverList = [];
+  for (const item of needCover) {
+    if (fallbackInFlight.has('c:' + item.hash)) continue;
+    fallbackInFlight.add('c:' + item.hash);
+    coverList.push(item);
+  }
+  if (!searchList.length && !coverList.length) return;
+
+  (async () => {
+    try {
+      const matchedEntries = [];
+      if (searchList.length) {
+        let idx = 0;
+        const workerCount = Math.min(FALLBACK_CONCURRENCY, searchList.length);
+        const results = [];
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (idx < searchList.length) {
+            const cur = searchList[idx++];
+            const hit = await neteaseMatchTrack(cur.track).catch(() => null);
+            results.push({ hash: cur.hash, hit });
+          }
+        }));
+        const map = neteaseFallbackMap();
+        let dirty = false;
+        const now = Date.now();
+        for (const { hash, hit } of results) {
+          if (hit) {
+            const entry = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: now };
+            map[hash] = entry;
+            matchedEntries.push({ hash, id: hit.id });
+            dirty = true;
+          } else if (!map[hash] || !map[hash].id) {
+            map[hash] = { missAt: now };
+            dirty = true;
+          }
+        }
+        if (dirty) save(NETEASE_FALLBACK_KEY, map);
+      }
+
+      const allCovers = coverList.concat(matchedEntries);
+      if (allCovers.length) {
+        const { details, attempted } = await neteaseSongDetails(allCovers.map((x) => x.id));
+        if (attempted.size) {
+          const map = neteaseFallbackMap();
+          const now = Date.now();
+          let dirty = false;
+          for (const item of allCovers) {
+            if (!attempted.has(Number(item.id))) continue;
+            const entry = map[item.hash];
+            if (!entry || !entry.id) continue;
+            const d = details.get(Number(item.id));
+            if (d && (d.cover || d.albumId)) {
+              if (d.cover) entry.cover = d.cover;
+              if (d.album) entry.album = d.album;
+              if (d.albumId) entry.albumId = d.albumId;
+              delete entry.coverMissAt;
+            } else {
+              entry.coverMissAt = now;
+            }
+            dirty = true;
+          }
+          if (dirty) save(NETEASE_FALLBACK_KEY, map);
+        }
+      }
+    } catch (e) {
+      // 后台补齐失败不影响歌单正常浏览，下次打开会自动重试。
+    } finally {
+      for (const item of searchList) fallbackInFlight.delete('s:' + item.hash);
+      for (const item of coverList) fallbackInFlight.delete('c:' + item.hash);
+    }
+  })();
+}
+
+// 立即套用本地已缓存的网易云回落（0 网络耗时），未缓存的曲目和缺封面的条目
+// 放到后台 6 并发池静默补齐，不再阻塞歌单页面打开。
+function attachNeteaseFallbacks(tracks) {
   const autoOn = neteaseFallbackOn();
   const todo = tracks.filter((t) => t && t.unavailable && parseId(t.id).hash);
   if (!todo.length) return;
   const map = neteaseFallbackMap();
+  const needSearch = [];
   const needCover = [];
-  let dirty = false;
+  const seenSearch = new Set();
+  const seenCover = new Set();
+  const now = Date.now();
   for (const t of todo) {
     const hash = parseId(t.id).hash.toLowerCase();
-    let entry = map[hash];
+    const entry = map[hash];
     if (!entry || !entry.id) {
       if (!autoOn) continue;
-      if (entry && entry.missAt && Date.now() - entry.missAt < NETEASE_MISS_TTL) continue;
-      const hit = await neteaseMatchTrack(t).catch(() => null);
-      if (!hit) {
-        map[hash] = { missAt: Date.now() };
-        dirty = true;
-        continue;
+      if (entry && entry.missAt && now - entry.missAt < NETEASE_MISS_TTL) continue;
+      if (!seenSearch.has(hash)) {
+        seenSearch.add(hash);
+        needSearch.push({ hash, track: t });
       }
-      entry = { id: hit.id, name: hit.name, artist: hit.artist, duration: hit.duration, at: Date.now() };
-      map[hash] = entry;
-      dirty = true;
-    } else if (!autoOn && !entry.explicit) {
       continue;
     }
-    const src = String(entry.source || 'netease').trim() || 'netease';
-    if (src === 'netease' && (!entry.cover || !entry.albumId) && (!entry.coverMissAt || Date.now() - entry.coverMissAt >= NETEASE_MISS_TTL)) {
-      needCover.push({ hash, id: entry.id });
-    }
+    if (!autoOn && !entry.explicit) continue;
     markNeteaseFallback(t, entry);
-  }
-  if (needCover.length) {
-    const { details, attempted } = await neteaseSongDetails(needCover.map((x) => x.id));
-    if (attempted.size) {
-      const now = Date.now();
-      for (const item of needCover) {
-        if (!attempted.has(Number(item.id))) continue;
-        const entry = map[item.hash];
-        if (!entry || !entry.id) continue;
-        const d = details.get(Number(item.id));
-        if (d && (d.cover || d.albumId)) {
-          if (d.cover) entry.cover = d.cover;
-          if (d.album) entry.album = d.album;
-          if (d.albumId) entry.albumId = d.albumId;
-          delete entry.coverMissAt;
-        } else {
-          entry.coverMissAt = now;
-        }
-        dirty = true;
-      }
-      for (const t of todo) {
-        const hash = parseId(t.id).hash.toLowerCase();
-        const entry = map[hash];
-        if (entry && entry.id) markNeteaseFallback(t, entry);
+    const src = String(entry.source || 'netease').trim() || 'netease';
+    if (src === 'netease' && (!entry.cover || !entry.albumId) && (!entry.coverMissAt || now - entry.coverMissAt >= NETEASE_MISS_TTL)) {
+      if (!seenCover.has(hash)) {
+        seenCover.add(hash);
+        needCover.push({ hash, id: entry.id });
       }
     }
   }
-  if (dirty) save(NETEASE_FALLBACK_KEY, map);
+  if (needSearch.length || needCover.length) {
+    runNeteaseFallbackBackground(needSearch, needCover);
+  }
 }
 
 async function neteaseStreamForId(id, quality) {
@@ -1066,12 +1138,12 @@ async function tracksFromListPage(gid, raw) {
       }
     }
   }
-  if (out.some((t) => t && t.unavailable)) await attachNeteaseFallbacks(out);
+  if (out.some((t) => t && t.unavailable)) attachNeteaseFallbacks(out);
   return out;
 }
 
 // 歌单里的歌：一页最多 300 首，begin_idx 是「已拿到的条数」。
-async function listTracks(gid, begin, pagesize) {
+async function listTracksRaw(gid, begin, pagesize) {
   // 这个接口不能带 x-router，带了网关就 404。
   const r = await api('/pubsongs/v2/get_other_list_file_nofilt', {
     params: {
@@ -1088,25 +1160,28 @@ async function listTracks(gid, begin, pagesize) {
   });
   const data = (r.json && r.json.data) || {};
   const raw = data.songs || [];
-  // raw 里有已下架的占位条目，翻页要用原始条数推进，不能用转换后的条数。
-  // 占位条目只有 fileid / shield，没有 hash 和歌名：旧接口 toTracks() 会把它们丢掉。
-  // 这里用云歌单接口补全元数据，再按原顺序插回，并标成 unavailable（宿主会灰显）。
-  return { songs: await tracksFromListPage(gid, raw), raw: raw.length, count: Number(data.count || 0) };
+  return { raw, count: Number(data.count || 0) };
 }
 
 async function loadListTracks(gid, limit) {
   const max = limit || 6;
-  const out = [];
-  let count = 0;
-  let begin = 0;
-  for (let i = 0; i < max; i++) {
-    const page = await listTracks(gid, begin, TRACK_PAGE);
-    count = page.count || count;
-    out.push(...page.songs);
-    begin += page.raw;
-    if (!page.raw || (count && begin >= count)) break;
+  const first = await listTracksRaw(gid, 0, TRACK_PAGE);
+  const allRaw = first.raw.slice();
+  let count = first.count || 0;
+  if (first.raw.length > 0 && count > first.raw.length && max > 1) {
+    const step = first.raw.length;
+    const begins = [];
+    for (let i = 1; i < max && i * step < count; i++) {
+      begins.push(i * step);
+    }
+    const pages = await Promise.all(begins.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
+    for (const page of pages) {
+      if (page.count) count = page.count;
+      if (page.raw.length) allRaw.push(...page.raw);
+    }
   }
-  return { tracks: out, total: count || out.length };
+  const tracks = await tracksFromListPage(gid, allRaw);
+  return { tracks, total: count || tracks.length };
 }
 
 async function rankList() {
@@ -1942,15 +2017,22 @@ export async function hotSearches() {
 }
 
 export async function album({ id }) {
-  const info = await albumInfo(id);
-  // 专辑曲目接口一页最多 50 首，多了直接报 invalid param。
-  const tracks = [];
-  let total = 0;
-  for (let page = 1; page <= 10; page++) {
-    const part = await albumSongs(id, page, 50);
-    total = part.total || total;
-    tracks.push(...part.songs);
-    if (!part.songs.length || tracks.length >= total) break;
+  // 专辑曲目接口一页最多 50 首，多了直接报 invalid param；先并行拿详情与第 1 页，再并行补余下页。
+  const [info, first] = await Promise.all([
+    albumInfo(id),
+    albumSongs(id, 1, 50),
+  ]);
+  const tracks = first.songs.slice();
+  let total = first.total || 0;
+  if (first.songs.length > 0 && total > first.songs.length) {
+    const maxPage = Math.min(10, Math.ceil(total / 50));
+    const pages = [];
+    for (let page = 2; page <= maxPage; page++) pages.push(page);
+    const rest = await Promise.all(pages.map((p) => albumSongs(id, p, 50)));
+    for (const part of rest) {
+      total = part.total || total;
+      if (part.songs.length) tracks.push(...part.songs);
+    }
   }
   const a = toAlbum(info);
   a.id = String(id);
@@ -1967,9 +2049,11 @@ export async function artist({ id }) {
     if (!hit) throw fail(T('找不到这个歌手'), 'unavailable');
     authorId = String(hit.AuthorId);
   }
-  const info = await artistInfo(authorId);
-  const songs = await artistSongs(authorId, 1, 100);
-  const albums = await artistAlbums(authorId, 1, 30).catch(() => []);
+  const [info, songs, albums] = await Promise.all([
+    artistInfo(authorId),
+    artistSongs(authorId, 1, 100),
+    artistAlbums(authorId, 1, 30).catch(() => []),
+  ]);
   const base = toArtist(info);
   base.id = authorId;
   return { artist: base, tracks: songs.songs, albums, related: [] };
@@ -1984,8 +2068,10 @@ export async function playlist({ id }) {
   const pid = String(id || '');
   if (pid.indexOf('rank:') === 0) {
     const rankId = pid.slice(5);
-    const ranks = await rankList().catch(() => []);
-    const songs = await rankSongs(rankId, 1, TRACK_PAGE).catch(() => ({ songs: [], total: 0 }));
+    const [ranks, songs] = await Promise.all([
+      rankList().catch(() => []),
+      rankSongs(rankId, 1, TRACK_PAGE).catch(() => ({ songs: [], total: 0 })),
+    ]);
     const meta = ranks.find((r) => r.id === rankId) || {};
     return {
       id: pid,
@@ -2010,13 +2096,15 @@ export async function playlist({ id }) {
     if (one && one.global_collection_id) return await playlist({ id: one.global_collection_id });
     throw fail(T('这个歌单打不开'), 'unavailable');
   }
-  const info = await listInfo(pid);
+  const [info, songs, meta] = await Promise.all([
+    listInfo(pid),
+    loadListTracks(pid),
+    myListMeta(pid).catch(() => null),
+  ]);
   const a = toPlaylist(Object.assign({}, info, { global_collection_id: pid }));
-  const songs = await loadListTracks(pid);
   a.tracks = songs.tracks;
   a.trackCount = songs.total || a.trackCount;
   // 歌单详情页的心形只认这里回的 saved / fixed（宿主 remote.dart 靠它渲染）。
-  const meta = await myListMeta(pid).catch(() => null);
   if (meta) {
     a.mine = meta.mine;
     a.saved = meta.saved;
