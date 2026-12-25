@@ -807,52 +807,107 @@ async function listInfo(gid) {
 // 把占位条目按原顺序补回列表，并设置 Track.unavailable —— 宿主会显示成灰色、不能双击播放。
 const CLOUD_LIST_META_TTL = 5 * 60 * 1000;
 const cloudListMetaCache = new Map();
+const cloudListMetaInFlight = new Map();
 
-async function cloudListMeta(gid) {
+function cachedListHint(gid) {
+  const g = String(gid || '');
+  if (!g) return null;
+  const lists = (myListsCache && myListsCache.lists) || [];
+  let entry = lists.find((x) => x && String(x.list_create_gid || '') === g);
+  if (!entry) {
+    const parts = g.split('_');
+    if (parts.length >= 5 && parts[0] === 'collection' && String(parts[2]) === String(auth().userid)) {
+      const lid = Number(parts[3]) || 0;
+      entry = lists.find((x) => x && Number(x.listid) === lid);
+    }
+  }
+  if (!entry) return null;
+  return {
+    count: Number(pick(entry, 'count', 'song_count', 'songcount', 'percount') || 0),
+    type: Number(entry.type || 0) === 1 ? 1 : 0,
+  };
+}
+
+function isOwnCloudList(gid) {
+  const g = String(gid || '');
+  const a = auth();
+  if (!a.token || !listIdOf(g)) return false;
+  if (g.indexOf('collection_3_' + String(a.userid) + '_') === 0) return true;
+  return !!cachedListHint(g);
+}
+
+async function cloudListMeta(gid, opt) {
   const key = String(gid || '');
   const hit = cloudListMetaCache.get(key);
   if (hit && Date.now() - hit.at < CLOUD_LIST_META_TTL) return hit.map;
-  const map = new Map();
-  const listid = listIdOf(key);
-  const a = auth();
-  if (listid && a.token) {
-    const fetchPage = async (type, page) => {
-      try {
-        const r = await api('/v4/get_list_all_file_v3', {
-          method: 'POST',
-          router: CLOUD_ROUTER,
-          data: {
-            listid, userid: Number(a.userid) || 0, type, page, pagesize: TRACK_PAGE,
-            area_code: 1, allplatform: 1, show_cover: 1, token: a.token,
-          },
-        });
-        return (r.json && r.json.data) || {};
-      } catch (e) {
-        return {};
-      }
-    };
-    for (const type of [0, 1]) {
-      const first = await fetchPage(type, 1);
-      const info = first.info || [];
-      if (!info.length) continue;
-      for (const row of info) if (row && row.fileid) map.set(Number(row.fileid), row);
-      const total = Number(first.count || 0);
-      if (info.length >= TRACK_PAGE && total > info.length) {
-        const maxPage = Math.min(20, Math.ceil(total / TRACK_PAGE));
-        const pages = [];
-        for (let p = 2; p <= maxPage; p++) pages.push(p);
-        const rest = await Promise.all(pages.map((p) => fetchPage(type, p)));
-        for (const data of rest) {
+  if (cloudListMetaInFlight.has(key)) return await cloudListMetaInFlight.get(key);
+
+  const task = (async () => {
+    const map = new Map();
+    const listid = listIdOf(key);
+    const a = auth();
+    if (listid && a.token) {
+      const fetchPage = async (type, page) => {
+        try {
+          const r = await api('/v4/get_list_all_file_v3', {
+            method: 'POST',
+            router: CLOUD_ROUTER,
+            data: {
+              listid, userid: Number(a.userid) || 0, type, page, pagesize: TRACK_PAGE,
+              area_code: 1, allplatform: 1, show_cover: 1, token: a.token,
+            },
+          });
+          return (r.json && r.json.data) || {};
+        } catch (e) {
+          return {};
+        }
+      };
+      const hint = opt || cachedListHint(key) || {};
+      const knownCount = Number(hint.count || 0);
+      const preferred = Number(hint.type || 0) === 1 ? 1 : 0;
+      const types = preferred === 1 ? [1, 0] : [0, 1];
+      for (const type of types) {
+        const initPages = knownCount > TRACK_PAGE && type === preferred
+          ? Math.min(20, Math.ceil(knownCount / TRACK_PAGE))
+          : 1;
+        const pageNums = [];
+        for (let p = 1; p <= initPages; p++) pageNums.push(p);
+        const batch = await Promise.all(pageNums.map((p) => fetchPage(type, p)));
+        const first = batch[0] || {};
+        const info = first.info || [];
+        if (!info.length) continue;
+        for (const data of batch) {
           for (const row of data.info || []) {
             if (row && row.fileid) map.set(Number(row.fileid), row);
           }
         }
+        const total = Number(first.count || 0);
+        const totalPages = info.length >= TRACK_PAGE && total > info.length
+          ? Math.min(20, Math.ceil(total / TRACK_PAGE))
+          : initPages;
+        if (totalPages > initPages) {
+          const extra = [];
+          for (let p = initPages + 1; p <= totalPages; p++) extra.push(p);
+          const rest = await Promise.all(extra.map((p) => fetchPage(type, p)));
+          for (const data of rest) {
+            for (const row of data.info || []) {
+              if (row && row.fileid) map.set(Number(row.fileid), row);
+            }
+          }
+        }
+        break;
       }
-      break;
     }
+    cloudListMetaCache.set(key, { at: Date.now(), map });
+    return map;
+  })();
+
+  cloudListMetaInFlight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    cloudListMetaInFlight.delete(key);
   }
-  cloudListMetaCache.set(key, { at: Date.now(), map });
-  return map;
 }
 
 function placeholderTrack(row) {
@@ -1145,12 +1200,12 @@ async function neteaseStreamForId(id, quality) {
   return out;
 }
 
-async function tracksFromListPage(gid, raw) {
+async function tracksFromListPage(gid, raw, cloudPromise) {
   let out;
   if (!raw.some((s) => s && !s.hash && s.fileid)) {
     out = toTracks(raw);
   } else {
-    const meta = await cloudListMeta(gid).catch(() => null);
+    const meta = await (cloudPromise || cloudListMeta(gid).catch(() => null));
     if (!meta || !meta.size) {
       out = toTracks(raw);
     } else {
@@ -1176,7 +1231,6 @@ async function listTracksRaw(gid, begin, pagesize) {
       type: 1,
       mode: 1,
       personal_switch: 1,
-      extend_fields: 'abtags,hot_cmt,popularization',
       pagesize,
       global_collection_id: gid,
     },
@@ -1188,22 +1242,40 @@ async function listTracksRaw(gid, begin, pagesize) {
 
 async function loadListTracks(gid, limit) {
   const max = limit || 6;
-  const first = await listTracksRaw(gid, 0, TRACK_PAGE);
-  const allRaw = first.raw.slice();
-  let count = first.count || 0;
-  if (first.raw.length > 0 && count > first.raw.length && max > 1) {
-    const step = first.raw.length;
-    const begins = [];
-    for (let i = 1; i < max && i * step < count; i++) {
-      begins.push(i * step);
+  const hint = cachedListHint(gid);
+  const knownCount = hint ? hint.count : 0;
+  const initPages = knownCount > TRACK_PAGE ? Math.min(max, Math.ceil(knownCount / TRACK_PAGE)) : 1;
+  const begins = [];
+  for (let i = 0; i < initPages; i++) begins.push(i * TRACK_PAGE);
+
+  // 对自己的云歌单同步并行发起 cloudListMeta，把「分页 + 云歌单补全」从 4 轮串行压成 1 轮并行。
+  const cloudPromise = isOwnCloudList(gid)
+    ? cloudListMeta(gid, hint).catch(() => null)
+    : null;
+
+  const firstBatch = await Promise.all(begins.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
+  const allRaw = [];
+  let count = 0;
+  for (const page of firstBatch) {
+    if (page.count) count = page.count;
+    if (page.raw.length) allRaw.push(...page.raw);
+  }
+  const firstLen = (firstBatch[0] && firstBatch[0].raw.length) || 0;
+  if (firstLen > 0 && count > allRaw.length && initPages < max) {
+    const step = firstLen;
+    const more = [];
+    for (let i = initPages; i < max && i * step < count; i++) {
+      more.push(i * step);
     }
-    const pages = await Promise.all(begins.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
-    for (const page of pages) {
-      if (page.count) count = page.count;
-      if (page.raw.length) allRaw.push(...page.raw);
+    if (more.length) {
+      const rest = await Promise.all(more.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
+      for (const page of rest) {
+        if (page.count) count = page.count;
+        if (page.raw.length) allRaw.push(...page.raw);
+      }
     }
   }
-  const tracks = await tracksFromListPage(gid, allRaw);
+  const tracks = await tracksFromListPage(gid, allRaw, cloudPromise);
   return { tracks, total: count || tracks.length };
 }
 
@@ -2142,24 +2214,8 @@ let likedAllCache = { tracks: null, at: 0, count: 0 };
 
 async function likedAll() {
   if (likedAllCache.tracks && Date.now() - likedAllCache.at < 60 * 1000) return likedAllCache;
-  const tracks = [];
-  let count = 0;
-  let begin = 0;
-  for (let i = 0; i < 8; i++) {
-    const r = await api('/pubsongs/v2/get_other_list_file_nofilt', {
-      params: {
-        area_code: 1, begin_idx: begin, plat: 1, type: 1, mode: 1, personal_switch: 1,
-        extend_fields: 'abtags,hot_cmt,popularization', pagesize: TRACK_PAGE, global_collection_id: likedGid(),
-      },
-    });
-    const data = (r.json && r.json.data) || {};
-    const songs = data.songs || [];
-    count = Number(data.count || count);
-    tracks.push(...await tracksFromListPage(likedGid(), songs));
-    begin += songs.length;
-    if (!songs.length || (count && begin >= count)) break;
-  }
-  likedAllCache = { tracks, at: Date.now(), count: count || tracks.length };
+  const res = await loadListTracks(likedGid(), 8);
+  likedAllCache = { tracks: res.tracks, at: Date.now(), count: res.total || res.tracks.length };
   return likedAllCache;
 }
 
@@ -2287,7 +2343,7 @@ async function findLikedFileId(hash) {
     const r = await api('/pubsongs/v2/get_other_list_file_nofilt', {
       params: {
         area_code: 1, begin_idx: begin, plat: 1, type: 1, mode: 1, personal_switch: 1,
-        extend_fields: 'abtags,hot_cmt,popularization', pagesize: TRACK_PAGE, global_collection_id: likedGid(),
+        pagesize: TRACK_PAGE, global_collection_id: likedGid(),
       },
     });
     const data = (r.json && r.json.data) || {};
@@ -2673,7 +2729,7 @@ async function listFilesByGid(gid, maxPages) {
     const r = await api('/pubsongs/v2/get_other_list_file_nofilt', {
       params: {
         area_code: 1, begin_idx: begin, plat: 1, type: 1, mode: 1, personal_switch: 1,
-        extend_fields: 'abtags,hot_cmt,popularization', pagesize: TRACK_PAGE, global_collection_id: gid,
+        pagesize: TRACK_PAGE, global_collection_id: gid,
       },
     });
     const data = (r.json && r.json.data) || {};
