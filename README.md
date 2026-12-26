@@ -1,13 +1,13 @@
 # 酷狗音乐 Lite（YesPlayMusic Enhanced 增强版）
 
-> **增强衍生版说明**：本仓库是基于 [lanyi233/ypm-plugin-kugoulite](https://github.com/lanyi233/ypm-plugin-kugoulite) 持续优化的社区增强版，推荐搭配 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用。
+> **增强衍生版说明**：基于 [lanyi233/ypm-plugin-kugoulite](https://github.com/lanyi233/ypm-plugin-kugoulite) 持续优化的社区增强版，推荐搭配 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用。
 >
 > - **一键安装**：打开 YesPlayMusic → **设置 → 插件 → 安装插件**，粘贴 `github.com/AleHeinesen/ypm-plugin-kugoulite-enhanced`
-> - **相对原版新增功能**：
->   - **完整原始四档音质**：支持标准 128k / 极高 320k / 无损 FLAC / Hi-Res 逐曲查看与切换（过滤平台魔法/AI 音效，并恢复部分被误判无版权的可播曲目）
->   - **多方式官方登录**：弹窗内直接支持酷狗扫码、微信扫码、短信验证码、账号密码 4 种登录方式
->   - **评论、配图、副歌与资料补全**：支持歌曲/专辑评论（含热门、楼中楼与评论图片/表情）、点赞与评论数统计、副歌高潮标记、专辑与歌手简介、歌手全部歌曲分页排序与可点进列表的每日推荐
->   - **歌单管理与高清封面**：支持编辑歌单名称/简介/标签与云端更换封面、空封面歌单自动补图、高清原图封面、跨平台把歌加入酷狗歌单，以及可选关闭播放记录上报
+> - **核心增强**：
+>   - **原始四档无损/Hi-Res 音质探测**：过滤平台魔法/AI 修复音效，并恢复部分被概念版误判无版权的可播曲目
+>   - **跨平台歌单互通**：支持将其他音乐源的歌曲直接收入酷狗自建歌单，无版权曲目统一由主程序全平台自动补源
+>   - **副歌、评论与资料补全**：支持副歌高潮标记、歌曲/专辑评论（含楼中楼与评论配图）以及专辑与歌手简介
+>   - **隐私可控**：支持在插件设置中关闭播放记录上报
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
