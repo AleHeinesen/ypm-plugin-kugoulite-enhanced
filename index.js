@@ -1135,9 +1135,13 @@ function markNeteaseFallback(t, hit) {
     t.url = 'https://music.163.com/song?id=' + hit.id;
   }
   t.fallback = { source: src, id: String(hit.id) };
+  if (hit.explicit && hit.name && /\.[A-Za-z0-9]{2,5}$/.test(String(t.name || ''))) {
+    t.name = hit.name;
+  }
   if (hit.cover) {
     if (!t.album || typeof t.album !== 'object') t.album = { id: '', name: '', imageUrl: '' };
     t.album.imageUrl = hit.cover;
+    delete t.album.images;
   }
   if (hit.album && t.album && !t.album.name) {
     t.album.name = hit.album;
@@ -1233,18 +1237,21 @@ function runNeteaseFallbackBackground(needSearch, needCover) {
 // 立即套用本地已缓存的网易云回落（0 网络耗时），未缓存的曲目和缺封面的条目
 // 放到后台 6 并发池静默补齐，不再阻塞歌单页面打开。
 function attachNeteaseFallbacks(tracks) {
+  if (!Array.isArray(tracks) || !tracks.length) return;
   const autoOn = neteaseFallbackOn();
-  const todo = tracks.filter((t) => t && t.unavailable && parseId(t.id).hash);
-  if (!todo.length) return;
   const map = neteaseFallbackMap();
   const needSearch = [];
   const needCover = [];
   const seenSearch = new Set();
   const seenCover = new Set();
   const now = Date.now();
-  for (const t of todo) {
+  for (const t of tracks) {
+    if (!t) continue;
     const hash = parseId(t.id).hash.toLowerCase();
+    if (!hash) continue;
     const entry = map[hash];
+    const isExplicit = !!(entry && entry.id && entry.explicit);
+    if (!t.unavailable && !isExplicit) continue;
     if (!entry || !entry.id) {
       if (!autoOn) continue;
       if (entry && entry.missAt && now - entry.missAt < NETEASE_MISS_TTL) continue;
@@ -1254,7 +1261,7 @@ function attachNeteaseFallbacks(tracks) {
       }
       continue;
     }
-    if (!autoOn && !entry.explicit) continue;
+    if (!autoOn && !isExplicit) continue;
     markNeteaseFallback(t, entry);
     const src = String(entry.source || 'netease').trim() || 'netease';
     if (src === 'netease' && (!entry.cover || !entry.albumId) && (!entry.coverMissAt || now - entry.coverMissAt >= NETEASE_MISS_TTL)) {
@@ -1312,7 +1319,7 @@ async function tracksFromListPage(gid, raw, cloudPromise) {
   if (out.some((t) => t && t.unavailable)) {
     await recheckMainAppAvailability(out);
   }
-  if (out.some((t) => t && t.unavailable)) attachNeteaseFallbacks(out);
+  attachNeteaseFallbacks(out);
   return out;
 }
 
@@ -1572,11 +1579,22 @@ function privilegeBlocked(priv) {
   return false;
 }
 
+function hasPlayableAudioMeta(item) {
+  if (!item || typeof item !== 'object') return false;
+  const info = item.info || {};
+  return Number(info.filesize || item.filesize || 0) > 0 ||
+    Number(info.bitrate || item.bitrate || 0) > 0 ||
+    Number(item.level || 0) > 0 ||
+    String(item.quality || '').trim() !== '';
+}
+
 function mainAppAllows(priv) {
   if (!priv || typeof priv !== 'object') return false;
-  if (Number(priv.status) === 1 && Number(priv.privilege) !== 5) return true;
+  if (Number(priv.status) === 1 && Number(priv.privilege) !== 5 && hasPlayableAudioMeta(priv)) {
+    return true;
+  }
   const goods = Array.isArray(priv.relate_goods) ? priv.relate_goods : [];
-  return goods.some((g) => g && Number(g.privilege) !== 5);
+  return goods.some((g) => g && Number(g.privilege) !== 5 && hasPlayableAudioMeta(g));
 }
 
 // 酷狗概念版（appid=3116）会对部分老曲目返回 old_hide=1 / privilege=5，
@@ -1632,12 +1650,16 @@ async function fetchMainAppPrivileges(items) {
 }
 
 async function recheckMainAppAvailability(tracks) {
+  const fallbackMap = neteaseFallbackMap();
   const candidates = [];
   for (const t of tracks || []) {
     if (!t || !t.unavailable) continue;
     const p = parseId(t.id);
-    if (!p.hash) continue;
-    candidates.push({ track: t, hash: p.hash, albumId: p.albumId });
+    const hash = p.hash.toLowerCase();
+    if (!hash) continue;
+    const explicitEntry = fallbackMap[hash];
+    if (explicitEntry && explicitEntry.explicit) continue;
+    candidates.push({ track: t, hash, albumId: p.albumId });
   }
   if (!candidates.length) return;
   const map = await fetchMainAppPrivileges(candidates);

@@ -1214,3 +1214,137 @@ test('chorus() parses Kugou audio_climax timestamps', async () => {
     globalThis.fetch = realFetch;
   }
 });
+
+test('force-added external placeholder tracks keep cover, album, and fallback even when Kugou returns ghost privilege or hash', async () => {
+  const syntheticHash = 'd88e87abe74bfbd2dd40ab025e0eac65';
+  const directHash = '7aef39237cbb8841dc7da220e91ce787';
+  const ghostMissingHash = '99999999999999999999999999999999';
+  const storage = {
+    token: 'tok',
+    userid: '10001',
+    neteaseFallback: {
+      [syntheticHash]: {
+        source: 'netease',
+        id: 2007733647,
+        name: '精卫琵琶版',
+        artist: 'Jakub狗子哥',
+        album: '精卫',
+        albumId: '156739918',
+        cover: 'https://p1.music.126.net/JMXZKItFhfLZv3Qi0fXkow==/109951168236167201.jpg',
+        duration: 144000,
+        explicit: true,
+        at: Date.now(),
+      },
+      [directHash]: {
+        source: 'multisource',
+        id: 'qq:001abc',
+        name: '春水漾漾',
+        artist: 'Hea2t',
+        album: '春水漾漾',
+        albumId: '360888006',
+        cover: 'https://y.gtimg.cn/music/photo_new/T002R800x800M000001abc.jpg',
+        duration: 134000,
+        explicit: true,
+        at: Date.now(),
+      },
+    },
+  };
+  setupHost(storage, { neteaseFallback: 'false' });
+  const realFetch = globalThis.fetch;
+  let privQueriedHashes = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: '国风', count: 3 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 3,
+              songs: [
+                // Track 1: Kugou strips hash -> comes from cloudListMeta placeholderTrack (unavailable=true)
+                { fileid: 101 },
+                // Track 2: Kugou returns hash directly with privilege=0 (unavailable=undefined)
+                { hash: directHash.toUpperCase(), name: 'Hea2t - 春水漾漾.mp3', privilege: 0, timelen: 134000 },
+                // Track 3: Unknown purged hash without explicit fallback -> main-app returns ghost status=1/filesize=0
+                { fileid: 103 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v4/get_list_all_file_v3')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 3,
+              info: [
+                { fileid: 101, hash: syntheticHash.toUpperCase(), name: 'Jakub狗子哥 - 精卫琵琶版.mp3', timelen: 144000 },
+                { fileid: 103, hash: ghostMissingHash.toUpperCase(), name: '歌手 - 失效曲目.mp3', timelen: 180000 },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v2/get_res_privilege/lite')) {
+        const body = JSON.parse(init.body || '{}');
+        privQueriedHashes = (body.resource || []).map((r) => String(r.hash || '').toLowerCase());
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: privQueriedHashes.map((h) => ({
+              hash: h.toUpperCase(),
+              name: '',
+              status: 1,
+              privilege: 0,
+              level: 0,
+              quality: '',
+              info: { duration: 0, filesize: 0, bitrate: 0, extname: '' },
+              relate_goods: [],
+            })),
+          }),
+        };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?placeholderCover=' + Date.now());
+    const pl = await mod.playlist({ id: 'collection_3_10001_5_0' });
+    assert.equal(pl.tracks.length, 3);
+
+    // Explicit synthetic hash was NOT needlessly queried against Kugou main-app privilege API.
+    assert.deepEqual(privQueriedHashes, [ghostMissingHash]);
+
+    // Track 1 (placeholderTrack path) gets its NetEase cover, album, and fallback restored.
+    const t1 = pl.tracks[0];
+    assert.equal(t1.name, '精卫琵琶版');
+    assert.equal(t1.unavailable, undefined);
+    assert.equal(t1.album.name, '精卫');
+    assert.equal(t1.album.id, '156739918');
+    assert.equal(t1.album.imageUrl, 'https://p1.music.126.net/JMXZKItFhfLZv3Qi0fXkow==/109951168236167201.jpg');
+    assert.equal(t1.album.images, undefined);
+    assert.deepEqual(t1.fallback, { source: 'netease', id: '2007733647' });
+
+    // Track 2 (direct hash with privilege=0 path) ALSO gets its cover, album, clean name, and non-NetEase fallback.
+    const t2 = pl.tracks[1];
+    assert.equal(t2.name, '春水漾漾');
+    assert.equal(t2.album.name, '春水漾漾');
+    assert.equal(t2.album.imageUrl, 'https://y.gtimg.cn/music/photo_new/T002R800x800M000001abc.jpg');
+    assert.deepEqual(t2.fallback, { source: 'multisource', id: 'qq:001abc' });
+
+    // Track 3 (ghost privilege response with filesize=0) remains unavailable instead of falsely unblocked.
+    const t3 = pl.tracks[2];
+    assert.equal(t3.unavailable, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
