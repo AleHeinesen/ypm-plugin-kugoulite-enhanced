@@ -1250,3 +1250,110 @@ test('force-added external placeholder tracks keep cover, album, and fallback ev
     globalThis.fetch = realFetch;
   }
 });
+
+test('main-app appid=1005 backfills missing Kugou cover/album and unlocks status=3 concept-blocked Hi-Res streams', async () => {
+  const baseHash = '3f616c941e4314e5cef5d18c937a7e0c';
+  const hiresHash = '05f120cd23120b9a4c5c5a7493131025';
+  setupHost({ token: 'tok', userid: '10001', dfid: 'df1', mid: 'mid1' }, {});
+  const realFetch = globalThis.fetch;
+  let sawMainV5 = false;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: '华语', count: 1 }] }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { count: 1, songs: [{ fileid: 367 }] } }) };
+      }
+      if (u.includes('/v4/get_list_all_file_v3')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 1,
+              info: [{
+                fileid: 367,
+                hash: baseHash.toUpperCase(),
+                name: '爱唱歌的朋友呀 - 梦的光点 (神兵小将主题曲).mp3',
+                album_id: '41135346',
+                mixsongid: 283859314,
+                cover: '',
+                albuminfo: { name: '', id: 0 },
+                timelen: 231732,
+              }],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v2/get_res_privilege/lite')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{
+              hash: baseHash.toUpperCase(),
+              album_id: '41135346',
+              albumname: '阿蝉蝉的翻唱合集',
+              status: 1,
+              privilege: 0,
+              info: {
+                filesize: 3708177,
+                bitrate: 128,
+                image: 'http://imge.kugou.com/stdmusic/{size}/20201222/20201222101126706356.jpg',
+              },
+              relate_goods: [
+                { quality: '128', hash: baseHash.toUpperCase(), privilege: 0, info: { bitrate: 128, filesize: 3708177, extname: 'mp3' } },
+                { quality: 'high', hash: hiresHash.toUpperCase(), privilege: 0, info: { bitrate: 1677, filesize: 48595787, extname: 'flac' } },
+              ],
+            }],
+          }),
+        };
+      }
+      if (u.includes('/v5/url') && u.includes('appid=3116')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 3, priv_status: 0 }) };
+      }
+      if (u.includes('/v5/url') && u.includes('appid=1005')) {
+        sawMainV5 = true;
+        assert.ok(u.includes('album_id=41135346'));
+        assert.ok(u.includes('album_audio_id=283859314'));
+        assert.ok(u.includes('hash=' + hiresHash));
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            url: ['http://fsandroid.kugou.com/test-hires.flac'],
+            bitRate: 1678000,
+            extName: 'flac',
+            fileSize: 48595787,
+          }),
+        };
+      }
+      if (u.includes('fsandroid.kugou.com/test-hires.flac')) {
+        return { status: 206, text: async () => '' };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+
+    const mod = await import('../index.js?mainv5=' + Date.now());
+    const pl = await mod.playlist({ id: 'collection_3_10001_25_0' });
+    assert.equal(pl.tracks.length, 1);
+    const t = pl.tracks[0];
+    assert.equal(t.unavailable, undefined);
+    assert.equal(t.album.name, '阿蝉蝉的翻唱合集');
+    assert.equal(t.album.imageUrl, 'https://imge.kugou.com/stdmusic/20201222/20201222101126706356.jpg');
+    assert.equal(t.album.images.small, 'https://imge.kugou.com/stdmusic/240/20201222/20201222101126706356.jpg');
+
+    const st = await mod.stream({ id: t.id, quality: 'hires' });
+    assert.equal(sawMainV5, true);
+    assert.equal(st.quality, 'hires');
+    assert.equal(st.bitRate, 1678000);
+    assert.equal(st.type, 'flac');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

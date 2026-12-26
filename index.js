@@ -1099,7 +1099,7 @@ async function tracksFromListPage(gid, raw, cloudPromise) {
       }
     }
   }
-  if (out.some((t) => t && t.unavailable)) {
+  if (out.some((t) => t && (t.unavailable || !(t.album && t.album.imageUrl)))) {
     await recheckMainAppAvailability(out);
   }
   attachExternalTracks(out);
@@ -1353,6 +1353,9 @@ function rememberTierHashes(baseHash, priv) {
 }
 
 const MAIN_APPID = 1005;
+const MAIN_CLIENTVER = '12029';
+const MAIN_SALT = 'OIlwieks28dk2k092lksi2UIkp';
+const MAIN_KEY_SALT = '57ae12eb6890223e355ccfcb74edf70d';
 
 function privilegeBlocked(priv) {
   if (!priv || typeof priv !== 'object') return true;
@@ -1432,11 +1435,59 @@ async function fetchMainAppPrivileges(items) {
   return result;
 }
 
+async function mainAppV5Url(hash, albumId, audioId, quality) {
+  const h = String(hash || '').toLowerCase();
+  if (!h) return null;
+  const a = auth();
+  const mid = String(a.mid || md5('kugou-main-anon'));
+  const ct = String(nowSec());
+  const key = md5(h + MAIN_KEY_SALT + String(MAIN_APPID) + mid + '0');
+  const params = {
+    album_audio_id: String(Number(audioId) || 0),
+    album_id: String(Number(albumId) || 0),
+    appid: String(MAIN_APPID),
+    area_code: '1',
+    behavior: 'play',
+    cdnBackup: '1',
+    clienttime: ct,
+    clientver: MAIN_CLIENTVER,
+    cmd: '26',
+    dfid: String(a.dfid || '-'),
+    hash: h,
+    IsFreePart: '0',
+    key,
+    mid,
+    module: '',
+    pid: '2',
+    pidversion: '3001',
+    quality: String(quality || '128'),
+    ssa_flag: 'is_fromtrack',
+    token: '',
+    userid: '0',
+    version: MAIN_CLIENTVER,
+  };
+  const sorted = Object.keys(params).sort().map((k) => k + '=' + params[k]).join('');
+  params.signature = md5(MAIN_SALT + sorted + MAIN_SALT);
+  const qs = Object.keys(params).map((k) => k + '=' + encodeURIComponent(params[k])).join('&');
+  try {
+    const res = await fetch('https://gateway.kugou.com/v5/url?' + qs, {
+      headers: { 'x-router': 'trackercdn.kugou.com' },
+    });
+    if (!res || res.status < 200 || res.status >= 300) return null;
+    const j = JSON.parse(await res.text());
+    return (j && (j.data || j)) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function recheckMainAppAvailability(tracks) {
   const extMap = externalTrackMap();
   const candidates = [];
   for (const t of tracks || []) {
-    if (!t || !t.unavailable) continue;
+    if (!t) continue;
+    const needsCover = !(t.album && t.album.imageUrl);
+    if (!t.unavailable && !needsCover) continue;
     const p = parseId(t.id);
     const hash = p.hash.toLowerCase();
     if (!hash) continue;
@@ -1448,9 +1499,29 @@ async function recheckMainAppAvailability(tracks) {
   const map = await fetchMainAppPrivileges(candidates);
   for (const c of candidates) {
     const item = map.get(c.hash);
+    if (!item || typeof item !== 'object') continue;
     if (mainAppAllows(item)) {
       delete c.track.unavailable;
       rememberTierHashes(c.hash, item);
+    }
+    const info = item.info || {};
+    const trans = item.trans_param || {};
+    const rawCover = String(info.image || trans.union_cover || '').trim();
+    if (rawCover && !(c.track.album && c.track.album.imageUrl)) {
+      if (!c.track.album || typeof c.track.album !== 'object') {
+        c.track.album = { id: '', name: '', imageUrl: '' };
+      }
+      c.track.album.imageUrl = imgOriginal(rawCover);
+      const set = imgSet(rawCover);
+      if (set) c.track.album.images = set;
+    }
+    const albumName = String(item.albumname || '').trim();
+    if (albumName && c.track.album && !c.track.album.name) {
+      c.track.album.name = albumName;
+    }
+    const albumId = String(item.album_id || '').trim();
+    if (albumId && albumId !== '0' && c.track.album && !c.track.album.id) {
+      c.track.album.id = albumId;
     }
   }
 }
@@ -1599,10 +1670,26 @@ async function songUrl(hash, albumId, audioId, quality) {
       if (msg) lastError = msg;
     }
 
-    // 二路：老 tracker（pid=409 + appid=1000）。它给的是 sharefs.kugou.com，
-    // 证书正常，https 可用；v5 抽风或给低码率时，用该档位自己的 hash 尝试取流。
+    // 一路 b：主版 appid=1005 /v5/url（带真实 album_id 与 album_audio_id）。
+    // 部分酷狗主端免费/翻唱曲在概念版 appid=3116 上会返回 status=3，但主端 appid=1005
+    // 能直接拿到完整音质（含 FLAC / Hi-Res）。
     const tierMap = q !== '128' ? await ensureTierMap() : (TIER_HASHES.get(h) || null);
     const qh = (tierMap && tierMap[q]) || h;
+    if (Number(d.status) === 3 || !urls.length) {
+      const dm = await mainAppV5Url(qh, albumId, audioId, q);
+      const mUrls = allUrls(dm);
+      if (mUrls.length && qualityLooksValid(q, dm, tierMap)) {
+        for (const u of mUrls) {
+          const st = await probe(u);
+          if (st === 'ok') return streamOf(u, dm, q, h);
+          if (st === 'denied') cdnBlocked = true;
+          else netBroken = true;
+        }
+      }
+    }
+
+    // 二路：老 tracker（pid=409 + appid=1000）。它给的是 sharefs.kugou.com，
+    // 证书正常，https 可用；v5 抽风或给低码率时，用该档位自己的 hash 尝试取流。
     const bits = q === '128' ? 128000 : q === '320' ? 320000 : 0;
     const d2 = await httpJson(
       'https://trackercdn.kugou.com/i/v2/?cmd=25&hash=' + qh +
