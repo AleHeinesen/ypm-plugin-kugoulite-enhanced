@@ -4,6 +4,7 @@
   "version": "1.4.1",
   "description": "把酷狗曲库接进 YesPlayMusic：搜索、歌单、排行榜、每日推荐，点歌即播，能管自己的歌单，还会自动签到来领会员。",
   "author": "lanyi233",
+  "repository": "https://github.com/AleHeinesen/ypm-plugin-kugoulite-enhanced",
   "icon": "icon.png",
   "minAppVersion": "3.0.0",
   "main": "index.js",
