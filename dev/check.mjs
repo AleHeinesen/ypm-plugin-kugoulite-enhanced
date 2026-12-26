@@ -87,9 +87,9 @@ const KNOWN = new Set([
   'signIn', 'signOut', 'account', 'profile',
   'home', 'browse', 'search', 'suggest', 'hotSearches',
   'library', 'liked', 'isLiked', 'like', 'savedAlbums', 'saveAlbum', 'followArtist', 'recent', 'played',
-  'album', 'artist', 'artistSongs', 'playlists', 'playlist', 'savePlaylist', 'createPlaylist', 'renamePlaylist',
+  'album', 'artist', 'artistSongs', 'playlists', 'playlist', 'savePlaylist', 'createPlaylist', 'renamePlaylist', 'updatePlaylist', 'updatePlaylistCover',
   'deletePlaylist', 'addToPlaylist', 'removeFromPlaylist', 'movePlaylistTrack',
-  'stream', 'qualities', 'lyrics', 'similar', 'station', 'dislike',
+  'stream', 'qualities', 'lyrics', 'chorus', 'similar', 'station', 'dislike',
   'comments', 'commentReplies', 'albumComments', 'albumCommentReplies', 'postComment', 'likeComment', 'trackStats', 'trackMenu', 'menuAction',
 ]);
 

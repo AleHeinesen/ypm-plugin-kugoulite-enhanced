@@ -1218,10 +1218,36 @@ async function dailySongs() {
   return value;
 }
 
+const PLAYLIST_COVERS_KEY = 'playlistCovers';
+
+function playlistCoverMap() {
+  const v = load(PLAYLIST_COVERS_KEY, {});
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+
+function rememberPlaylistCover(id, cover) {
+  const pid = String(id || '').trim();
+  const url = String(cover || '').trim();
+  if (!pid || !url) return;
+  const map = playlistCoverMap();
+  if (map[pid] === url) return;
+  map[pid] = url;
+  save(PLAYLIST_COVERS_KEY, map);
+}
+
+function firstTrackCover(tracks) {
+  for (const t of tracks || []) {
+    const u = t && t.album && String(t.album.imageUrl || '').trim();
+    if (u) return u;
+  }
+  return '';
+}
+
 async function myPlaylists() {
   const a = auth();
   const all = await allLists(true);
-  return all.lists.map((x) => {
+  const coverCache = playlistCoverMap();
+  const out = all.lists.map((x) => {
     const p = toPlaylist(x);
     // 歌单 id 一律用自己这一侧的 listid，写操作（改名/删除/加歌）都靠它定位。
     p.id = 'collection_3_' + a.userid + '_' + Number(x.listid || 0) + '_0';
@@ -1234,8 +1260,32 @@ async function myPlaylists() {
     p.saved = Number(x.type || 0) === 1;
     // 默认收藏（is_def=1）和「我喜欢」（is_def=2）不能改名、不能删。
     p.fixed = Number(x.is_def || 0) > 0;
+    if (!p.imageUrl && coverCache[p.id]) {
+      p.imageUrl = coverCache[p.id];
+      const set = imgSet(p.imageUrl);
+      if (set) p.images = set;
+    }
     return p;
   }).filter((p) => p.name);
+
+  // 为封面为空且有歌的自建歌单（如「我喜欢」）并发拉取第 1 首曲目补齐封面，消除黑框占位。
+  const missing = out.filter((p) => !p.imageUrl && p.trackCount > 0).slice(0, 6);
+  if (missing.length) {
+    await Promise.all(missing.map(async (p) => {
+      try {
+        const firstPage = await listTracksRaw(p.id, 0, 5);
+        const tracks = await tracksFromListPage(p.id, firstPage.songs, null);
+        const c = firstTrackCover(tracks);
+        if (c) {
+          p.imageUrl = c;
+          const set = imgSet(c);
+          if (set) p.images = set;
+          rememberPlaylistCover(p.id, c);
+        }
+      } catch (e) { /* 忽略单条补封面失败，不阻塞歌单列表 */ }
+    }));
+  }
+  return out;
 }
 
 async function specialRecommend(page, pagesize) {
@@ -2373,6 +2423,15 @@ export async function playlist({ id }) {
   const a = toPlaylist(Object.assign({}, info, { global_collection_id: pid }));
   a.tracks = songs.tracks;
   a.trackCount = songs.total || a.trackCount;
+  if (!a.imageUrl) {
+    const fallbackCover = firstTrackCover(songs.tracks);
+    if (fallbackCover) {
+      a.imageUrl = fallbackCover;
+      const set = imgSet(fallbackCover);
+      if (set) a.images = set;
+      rememberPlaylistCover(pid, fallbackCover);
+    }
+  }
   // 歌单详情页的心形只认这里回的 saved / fixed（宿主 remote.dart 靠它渲染）。
   if (meta) {
     a.mine = meta.mine;
@@ -3032,6 +3091,7 @@ export async function renamePlaylist({ id, name }) {
   if (!listid) throw fail(T('这个歌单不能改名'), 'unsupported');
   if (!title) throw fail(T('歌单名不能为空'));
   const lists = await allLists(true);
+  const existing = lists.lists.find((x) => Number(x.listid) === listid);
   const a = auth();
   // total_ver 必须跟服务端一致，传 0 会返回 30203。
   const r = await cloudCall('/v1/modify_list', {
@@ -3039,13 +3099,96 @@ export async function renamePlaylist({ id, name }) {
     listid,
     type: 0,
     sort: 0,
-    tags: '',
-    intro: '',
+    tags: String(existing?.tags || ''),
+    intro: String(existing?.intro || ''),
     name: title,
   }, { params: { token: a.token, userid: meId(), last_time: nowSec(), last_area: 'gztx' } });
   const info = (r.json && r.json.data && r.json.data.info) || {};
   if (String(info.name || '') !== title) throw fail(T('改名失败，请稍后再试'));
   resetListCaches();
+}
+
+export async function updatePlaylist({ id, name, description, tags } = {}) {
+  needLogin();
+  const listid = listIdOf(id);
+  const title = String(name || '').trim();
+  if (!listid) throw fail(T('这个歌单不能编辑'), 'unsupported');
+  if (!title) throw fail(T('歌单名不能为空'));
+  const lists = await allLists(true);
+  const existing = lists.lists.find((x) => Number(x.listid) === listid);
+  const intro = description !== undefined ? String(description ?? '').trim() : String(existing?.intro || '');
+  const tagStr = Array.isArray(tags)
+    ? tags.map((x) => String(x || '').trim()).filter(Boolean).join(',')
+    : String(existing?.tags || '');
+  const a = auth();
+  const r = await cloudCall('/v1/modify_list', {
+    total_ver: lists.totalVer,
+    listid,
+    type: 0,
+    sort: 0,
+    tags: tagStr,
+    intro,
+    name: title,
+  }, { params: { token: a.token, userid: meId(), last_time: nowSec(), last_area: 'gztx' } });
+  const info = (r.json && r.json.data && r.json.data.info) || {};
+  if (String(info.name || '') !== title) throw fail(T('更新歌单失败，请稍后再试'));
+  resetListCaches();
+}
+
+export async function updatePlaylistCover({ id, dataBase64, mimeType } = {}) {
+  needLogin();
+  const listid = listIdOf(id);
+  if (!listid) throw fail(T('这个歌单不能更换封面'), 'unsupported');
+  const b64 = String(dataBase64 || '').trim();
+  if (!b64) throw fail(T('图片数据为空'));
+  const bytes = b64Bytes(b64);
+  if (!bytes || !bytes.length) throw fail(T('图片数据无效'));
+  const mime = String(mimeType || 'image/jpeg').toLowerCase();
+  const extendName = mime.includes('png') ? '.png' : mime.includes('webp') ? '.webp' : mime.includes('gif') ? '.gif' : '.jpg';
+  const now = new Date(Date.now() + 8 * 60 * 60 * 1000);
+  const dateStr = now.getUTCFullYear()
+    + String(now.getUTCMonth() + 1).padStart(2, '0')
+    + String(now.getUTCDate()).padStart(2, '0');
+  const uploadMd5 = md5(dateStr + 'hewry678WEK23D').toLowerCase();
+  const uploadUrl = 'http://imgphp.kugou.com/imageupload/stream.php'
+    + '?type=custom'
+    + '&extendName=' + encodeURIComponent(extendName)
+    + '&md5=' + encodeURIComponent(uploadMd5)
+    + '&jsonResponse=1';
+  const upRes = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: bytes,
+  });
+  let upJson = null;
+  try {
+    const raw = await upRes.text();
+    upJson = JSON.parse(raw);
+  } catch (_) {}
+  if (!upRes.ok || !upJson || !upJson.IsSuccess || !upJson.FileName) {
+    throw fail(T((upJson && upJson.Message) || '上传歌单封面失败，请稍后再试'));
+  }
+  const fileName = String(upJson.FileName).replace(/^custom\//, '');
+  const picPath = 'custom/' + fileName;
+  const lists = await allLists(true);
+  const existing = lists.lists.find((x) => Number(x.listid) === listid) || {};
+  const a = auth();
+  const r = await cloudCall('/v1/modify_list', {
+    total_ver: lists.totalVer,
+    listid,
+    type: Number(existing.type || 0),
+    sort: 0,
+    tags: String(existing.tags || ''),
+    intro: String(existing.intro || ''),
+    name: String(existing.name || ''),
+    pic: picPath,
+  }, { params: { token: a.token, userid: meId(), last_time: nowSec(), last_area: 'gztx' } });
+  if (!okRes(r)) throw fail(T('设置歌单封面失败，请稍后再试'));
+  const info = (r.json && r.json.data && r.json.data.info) || {};
+  const coverUrl = img(info.pic || ('https://imge.kugou.com/' + picPath), 400);
+  if (coverUrl) rememberPlaylistCover(id, coverUrl);
+  resetListCaches();
+  return { imageUrl: coverUrl };
 }
 
 export async function deletePlaylist({ id }) {
