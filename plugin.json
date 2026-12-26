@@ -12,7 +12,8 @@
   "acceptExternalTracks": true,
   "permissions": {
     "network": [
-      "*.kugou.com"
+      "*.kugou.com",
+      "*.weixin.qq.com"
     ]
   },
   "qualities": [

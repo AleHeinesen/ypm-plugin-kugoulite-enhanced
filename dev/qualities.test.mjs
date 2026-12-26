@@ -242,7 +242,7 @@ test('road-2 tracker uses per-tier 320k hash from relate_goods instead of downgr
 
 test('plugin.json no longer requests music.163.com or neteaseFallback setting, and playlist leaves uncopyrighted tracks for host cross-source fallback', async () => {
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
-  assert.deepEqual(m.permissions.network, ['*.kugou.com']);
+  assert.deepEqual(m.permissions.network, ['*.kugou.com', '*.weixin.qq.com']);
   assert.equal(m.settings.some((s) => s.key === 'neteaseFallback'), false);
 
   const hashUnavail = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -1401,6 +1401,54 @@ test('comments() extracts comment images and preserves image-only comments while
       'https://cmtimgbssdl.cloud.kugou.com/pic1.jpg',
       'https://cmtimgbssdl.cloud.kugou.com/pic2.gif',
     ]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('signIn() supports interactive tab switching to SMS code and password login', async () => {
+  const prompts = [];
+  const events = [
+    { type: 'tab', id: 'sms' },
+    { type: 'action', id: 'sendCode', values: { mobile: '13800138000' } },
+    { type: 'submit', values: { mobile: '13800138000', code: '654321' } },
+  ];
+  setupHost();
+  globalThis.host.signInPrompt = (p = {}) => prompts.push(p);
+  globalThis.host.signInWait = async () => events.shift() || { type: 'cancel' };
+  const realFetch = globalThis.fetch;
+  let sawSendCode = false;
+  let sawVerifyCode = false;
+  try {
+    globalThis.fetch = async (url, opt) => {
+      const u = String(url);
+      if (u.includes('/v2/qrcode')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { qrcode: 'kg_qr_1' } }) };
+      }
+      if (u.includes('/v7/send_mobile_code')) {
+        sawSendCode = true;
+        const body = JSON.parse(opt.body);
+        assert.equal(body.mobile, '13800138000');
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: {} }) };
+      }
+      if (u.includes('/v7/login_by_verifycode')) {
+        sawVerifyCode = true;
+        const body = JSON.parse(opt.body);
+        assert.equal(body.mobile, '13*****0');
+        assert.ok(body.pk && body.params);
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { token: 'kg_tok_sms', userid: '90001' } }) };
+      }
+      if (u.includes('playlist/info') || u.includes('collection_3_')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ list_create_username: '酷狗短信用户', create_user_pic: '' }] }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?multilogin=' + Date.now());
+    const acct = await mod.signIn();
+    assert.equal(sawSendCode, true);
+    assert.equal(sawVerifyCode, true);
+    assert.equal(acct.id, '90001');
+    assert.ok(prompts.some((p) => Array.isArray(p.tabs) && p.tabs.map((t) => t.id).join(',') === 'qr,wx,sms,password'));
   } finally {
     globalThis.fetch = realFetch;
   }

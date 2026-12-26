@@ -375,12 +375,79 @@ function rsaPkcs1Hex(msg) {
   return modPow(bytesToBig(em), k.e, k.n).toString(16).padStart(k.size * 2, '0').toUpperCase();
 }
 
+// RSA 无填充加密（酷狗登录 pk 字段），返回大写 hex。
+function rsaNoPadHex(msg) {
+  const text = typeof msg === 'string' ? msg : JSON.stringify(msg);
+  if (typeof host !== 'undefined' && host.crypto && typeof host.crypto.rsaEncrypt === 'function') {
+    const pem = '-----BEGIN PUBLIC KEY-----\n' + LITE_RSA_PUB + '\n-----END PUBLIC KEY-----';
+    return host.crypto.rsaEncrypt(pem, text, 'none').toUpperCase();
+  }
+  const k = liteRsa();
+  const msgBytes = utf8Bytes(text);
+  if (msgBytes.length > k.size) throw new Error('rsa message too long');
+  const padded = new Uint8Array(k.size);
+  padded.set(msgBytes);
+  return modPow(bytesToBig(padded), k.e, k.n).toString(16).padStart(k.size * 2, '0').toUpperCase();
+}
+
+function hexToBytes(hex) {
+  const clean = String(hex || '').trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function aesHexDecrypt(hexData, tempKey) {
+  const key = md5(tempKey).slice(0, 32);
+  const iv = key.slice(16);
+  let text = '';
+  if (typeof host !== 'undefined' && host.crypto && typeof host.crypto.aesCbcDecrypt === 'function') {
+    text = host.crypto.aesCbcDecrypt(key, iv, String(hexData || ''));
+  } else {
+    text = bytesToUtf8(cbcDecrypt(key, iv, hexToBytes(hexData)));
+  }
+  try { return JSON.parse(text); } catch (e) { return text; }
+}
+
+function sha1Hex(str) {
+  const bytes = utf8Bytes(str);
+  const bitLen = bytes.length * 8;
+  const padLen = ((bytes.length + 8) >>> 6) + 1;
+  const words = new Uint32Array(padLen * 16);
+  for (let i = 0; i < bytes.length; i++) words[i >>> 2] |= bytes[i] << (24 - (i % 4) * 8);
+  words[bytes.length >>> 2] |= 0x80 << (24 - (bytes.length % 4) * 8);
+  words[words.length - 2] = Math.floor(bitLen / 0x100000000);
+  words[words.length - 1] = bitLen >>> 0;
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+  const rol = (v, s) => ((v << s) | (v >>> (32 - s))) >>> 0;
+  for (let i = 0; i < words.length; i += 16) {
+    for (let j = 0; j < 16; j++) w[j] = words[i + j];
+    for (let j = 16; j < 80; j++) w[j] = rol(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1);
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let j = 0; j < 80; j++) {
+      let f, k;
+      if (j < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (j < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (j < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const temp = (rol(a, 5) + f + e + k + w[j]) >>> 0;
+      e = d; d = c; c = rol(b, 30); b = a; a = temp;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map((x) => x.toString(16).padStart(8, '0')).join('');
+}
+
 // 关注歌手那族接口：随机 16 位当种子，MD5 后 32 位当 AES-256 key、后 16 位当 iv。
 function aesHexKey(text) {
   const tempKey = randStr(16).toLowerCase();
   const key = md5(tempKey).slice(0, 32);
   const iv = key.slice(16);
-  return { key: tempKey, hex: bytesToHex(cbcEncrypt(key, iv, utf8Bytes(text))) };
+  const hex = (typeof host !== 'undefined' && host.crypto && typeof host.crypto.aesCbcEncrypt === 'function')
+    ? host.crypto.aesCbcEncrypt(key, iv, String(text))
+    : bytesToHex(cbcEncrypt(key, iv, utf8Bytes(text)));
+  return { key: tempKey, hex };
 }
 
 function okRes(r) {
@@ -2063,57 +2130,448 @@ export async function account() {
   return { id: a.userid, name: name || T('酷狗用户'), imageUrl: avatar };
 }
 
-export async function signIn() {
-  // 1. 取二维码 key
-  const qr = await api('/v2/qrcode', {
-    base: 'https://login-user.kugou.com',
-    web: true,
-    params: {
-      appid: 1001,
-      type: 1,
-      plat: 4,
-      qrcode_txt: QR_LANDING + '?appid=' + APPID + '&',
-      srcappid: SRCAPPID,
-    },
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-  });
-  const key = ((qr.json && qr.json.data) || {}).qrcode;
-  if (!key) throw fail(T('酷狗没有返回二维码，请稍后再试'));
-  const dev = load('dev', '') || randStr(10);
-  save('dev', dev);
-  host.signInPrompt({ qr: QR_LANDING + '?qrcode=' + key, text: T('用酷狗 App 扫码登录') });
+const WX_LITE_APPID = 'wx72b795aca60ad321';
+const WX_LITE_SECRET = '33e486041e5e25729a4e3d2da7502f9a';
+const LITE_T1_KEY = '5e4ef500e9597fe004bd09a46d8add98';
+const LITE_T1_IV = '04bd09a46d8add98';
+const LITE_T2_KEY = 'fd14b35e3f81af3817a20ae7adae7020';
+const LITE_T2_IV = '17a20ae7adae7020';
 
-  // 2. 轮询扫码状态：1 待扫码、2 已扫码、4 成功、0 过期。
-  const deadline = Date.now() + 9 * 60 * 1000;
-  let scanned = false;
-  while (Date.now() < deadline) {
-    await sleep(2000);
-    const r = await api('/v2/get_userinfo_qrcode', {
-      base: 'https://login-user.kugou.com',
-      web: true,
-      params: { plat: 4, appid: Number(APPID), srcappid: SRCAPPID, qrcode: key, dev },
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const d = (r.json && r.json.data) || {};
-    const status = Number(d.status || 0);
-    if (status === 4 && d.token) {
-      setAuth(d.token, d.userid);
-      try {
-        const info = await listInfo('collection_3_' + d.userid + '_2_0');
-        if (info.list_create_username) {
-          save('nickname', String(info.list_create_username));
-          save('avatar', img(info.create_user_pic, 240));
-        }
-      } catch (e) { /* 昵称稍后再补 */ }
-      return await account();
-    }
-    if (status === 2 && !scanned) {
-      scanned = true;
-      host.signInPrompt({ qr: QR_LANDING + '?qrcode=' + key, text: T('已扫码，请在手机上确认') });
-    }
-    if (status === 0) throw fail(T('二维码已过期，请重新登录'), 'signIn');
+function deviceGuid() {
+  let v = load('guid', '');
+  if (!v) { v = md5(uuid()); save('guid', v); }
+  return v;
+}
+
+function deviceMac() {
+  let v = load('mac', '');
+  if (!v) {
+    const parts = [];
+    for (let i = 0; i < 6; i++) parts.push(Math.floor(Math.random() * 256).toString(16).padStart(2, '0').toUpperCase());
+    v = parts.join(':');
+    save('mac', v);
   }
-  throw fail(T('登录超时，请重试'), 'signIn');
+  return v;
+}
+
+function deviceDev() {
+  let v = load('dev', '');
+  if (!v) { v = randStr(10); save('dev', v); }
+  return v;
+}
+
+function kugouLiteT1T2(nowMs) {
+  const enc = (text, key, iv) => (typeof host !== 'undefined' && host.crypto && typeof host.crypto.aesCbcEncrypt === 'function')
+    ? host.crypto.aesCbcEncrypt(key, iv, text)
+    : bytesToHex(cbcEncrypt(key, iv, utf8Bytes(text)));
+  const t1 = enc('|' + nowMs, LITE_T1_KEY, LITE_T1_IV);
+  const t2 = enc(deviceGuid() + '|0f607264fc6318a92b9e13c65db7cd3c|' + deviceMac() + '|' + deviceDev() + '|' + nowMs, LITE_T2_KEY, LITE_T2_IV);
+  return { t1, t2 };
+}
+
+function extractKugouLoginResult(body, aesTempKey) {
+  if (!body || Number(body.status) !== 1) {
+    const msg = String(body?.data || body?.errmsg || body?.error || body?.msg || '').trim();
+    return { ok: false, error: msg || T('酷狗登录失败，请重试') };
+  }
+  const d = (body.data && typeof body.data === 'object') ? { ...body.data } : {};
+  if (d.secu_params && aesTempKey) {
+    try {
+      const dec = aesHexDecrypt(d.secu_params, aesTempKey);
+      if (dec && typeof dec === 'object') Object.assign(d, dec);
+      else if (typeof dec === 'string' && dec) d.token = dec;
+    } catch (e) { /* 忽略解密失败，下面统一校验 token */ }
+  }
+  if (!d.token || !d.userid) {
+    return { ok: false, error: T('酷狗未返回有效登录凭据，请改用酷狗 App 扫码登录') };
+  }
+  return { ok: true, token: String(d.token), userid: String(d.userid) };
+}
+
+async function finishKugouAuth(token, userid) {
+  setAuth(token, userid);
+  try {
+    const info = await listInfo('collection_3_' + userid + '_2_0');
+    if (info.list_create_username) {
+      save('nickname', String(info.list_create_username));
+      save('avatar', img(info.create_user_pic, 240));
+    }
+  } catch (e) { /* 昵称稍后再补 */ }
+  return await account();
+}
+
+export async function signIn() {
+  const interactive = typeof host !== 'undefined' && typeof host.signInWait === 'function';
+  const tabs = interactive ? [
+    { id: 'qr', label: T('酷狗扫码') },
+    { id: 'wx', label: T('微信扫码') },
+    { id: 'sms', label: T('验证码') },
+    { id: 'password', label: T('密码') },
+  ] : undefined;
+
+  let activeTab = 'qr';
+  let smsCooldownUntil = 0;
+  const deadline = Date.now() + 9 * 60 * 1000;
+
+  function prompt(spec = {}) {
+    if (!interactive) {
+      host.signInPrompt({ qr: spec.qr || '', text: spec.text || '' });
+      return;
+    }
+    host.signInPrompt({ tabs, activeTab, ...spec });
+  }
+
+  async function waitNext(ms = 0) {
+    if (!interactive) {
+      await sleep(ms || 2000);
+      return null;
+    }
+    return await host.signInWait(ms);
+  }
+
+  function smsPrompt({ text = '', error = '', busy = false } = {}) {
+    prompt({
+      text: text || T('使用酷狗绑定手机号和短信验证码登录'),
+      error,
+      busy,
+      submitText: T('登录'),
+      fields: [
+        { key: 'mobile', label: T('手机号'), placeholder: T('请输入 11 位手机号') },
+        {
+          key: 'code',
+          label: T('验证码'),
+          placeholder: T('请输入短信验证码'),
+          action: { id: 'sendCode', label: T('获取验证码'), cooldownUntil: smsCooldownUntil },
+        },
+      ],
+    });
+  }
+
+  function passwordPrompt({ text = '', error = '', busy = false } = {}) {
+    prompt({
+      text: text || T('使用酷狗账号 / 手机号和密码登录'),
+      error,
+      busy,
+      submitText: T('登录'),
+      fields: [
+        { key: 'username', label: T('账号 / 手机号'), placeholder: T('请输入酷狗账号或手机号') },
+        { key: 'password', label: T('密码'), placeholder: T('请输入登录密码'), type: 'password' },
+      ],
+    });
+  }
+
+  try {
+    while (Date.now() < deadline) {
+      if (activeTab === 'qr') {
+        prompt({ text: T('正在获取酷狗登录二维码…') });
+        const qr = await api('/v2/qrcode', {
+          base: 'https://login-user.kugou.com',
+          web: true,
+          params: {
+            appid: 1001,
+            type: 1,
+            plat: 4,
+            qrcode_txt: QR_LANDING + '?appid=' + APPID + '&',
+            srcappid: SRCAPPID,
+          },
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        const key = ((qr.json && qr.json.data) || {}).qrcode;
+        if (!key) {
+          if (!interactive) throw fail(T('酷狗没有返回二维码，请稍后再试'));
+          prompt({ error: T('酷狗没有返回二维码，请稍后再试') });
+          const ev = await waitNext(0);
+          if (!ev || ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+          if (ev.type === 'tab' && ev.id) activeTab = ev.id;
+          continue;
+        }
+        const dev = deviceDev();
+        const qrText = QR_LANDING + '?qrcode=' + key;
+        prompt({ qr: qrText, text: T('用酷狗 App 扫码登录') });
+
+        let scanned = false;
+        let switched = false;
+        while (Date.now() < deadline) {
+          const ev = await waitNext(2000);
+          if (ev) {
+            if (ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+            if (ev.type === 'tab' && ev.id && ev.id !== activeTab) {
+              activeTab = ev.id;
+              switched = true;
+              break;
+            }
+            continue;
+          }
+          const r = await api('/v2/get_userinfo_qrcode', {
+            base: 'https://login-user.kugou.com',
+            web: true,
+            params: { plat: 4, appid: Number(APPID), srcappid: SRCAPPID, qrcode: key, dev },
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+          });
+          const d = (r.json && r.json.data) || {};
+          const status = Number(d.status || 0);
+          if (status === 4 && d.token) {
+            return await finishKugouAuth(d.token, d.userid);
+          }
+          if (status === 2 && !scanned) {
+            scanned = true;
+            prompt({ qr: qrText, text: T('已扫码，请在手机上确认') });
+          }
+          if (status === 0) {
+            if (!interactive) throw fail(T('二维码已过期，请重新登录'), 'signIn');
+            prompt({ text: T('二维码已过期，正在刷新…') });
+            break;
+          }
+        }
+        if (switched) continue;
+        continue;
+      }
+
+      if (activeTab === 'wx') {
+        prompt({ text: T('正在获取微信登录二维码…') });
+        let wxUuid = '';
+        try {
+          const tokRes = await fetch('https://api.weixin.qq.com/cgi-bin/token?' + qs({
+            appid: WX_LITE_APPID, secret: WX_LITE_SECRET, grant_type: 'client_credential',
+          }));
+          const tokJson = await tokRes.json();
+          if (!tokJson?.access_token) throw new Error(tokJson?.errmsg || T('获取微信登录凭证失败'));
+          const tkRes = await fetch('https://api.weixin.qq.com/cgi-bin/ticket/getticket?' + qs({
+            access_token: tokJson.access_token, type: 2,
+          }));
+          const tkJson = await tkRes.json();
+          if (Number(tkJson?.errcode) !== 0 || !tkJson?.ticket) throw new Error(tkJson?.errmsg || T('获取微信登录票据失败'));
+          const timestamp = Date.now();
+          const noncestr = md5(randStr(16));
+          const signature = sha1Hex('appid=' + WX_LITE_APPID + '&noncestr=' + noncestr + '&sdk_ticket=' + tkJson.ticket + '&timestamp=' + timestamp);
+          const connRes = await fetch('https://open.weixin.qq.com/connect/sdk/qrconnect?' + qs({
+            appid: WX_LITE_APPID, noncestr, timestamp, scope: 'snsapi_userinfo', signature,
+          }));
+          const connJson = await connRes.json();
+          if (Number(connJson?.errcode) !== 0 || !connJson?.uuid) throw new Error(connJson?.errmsg || T('生成微信二维码失败'));
+          wxUuid = String(connJson.uuid);
+        } catch (e) {
+          prompt({ error: String(e?.message || e) });
+          const ev = await waitNext(0);
+          if (!ev || ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+          if (ev.type === 'tab' && ev.id) activeTab = ev.id;
+          continue;
+        }
+        const qrUrl = 'https://open.weixin.qq.com/connect/confirm?uuid=' + encodeURIComponent(wxUuid);
+        prompt({ qr: qrUrl, text: T('请用微信扫码并在手机上确认登录酷狗') });
+        let switched = false;
+        let wxCode = '';
+        while (Date.now() < deadline) {
+          const ev = await waitNext(500);
+          if (ev) {
+            if (ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+            if (ev.type === 'tab' && ev.id && ev.id !== activeTab) { activeTab = ev.id; switched = true; break; }
+            continue;
+          }
+          let chk = null;
+          try {
+            const r = await fetch('https://long.open.weixin.qq.com/connect/l/qrconnect?f=json&uuid=' + encodeURIComponent(wxUuid), {
+              signal: AbortSignal.timeout(12000),
+            });
+            chk = await r.json();
+          } catch (e) { continue; }
+          const code = Number(chk?.wx_errcode || 0);
+          if (code === 404) {
+            prompt({ qr: qrUrl, text: T('已扫码，请在微信中确认授权') });
+          } else if (code === 405 && chk?.wx_code) {
+            wxCode = String(chk.wx_code);
+            break;
+          } else if (code === 402) {
+            prompt({ text: T('二维码已过期，正在刷新…') });
+            break;
+          } else if (code === 403) {
+            prompt({ error: T('已在微信中取消登录，请切换方式或重试') });
+            const ev2 = await waitNext(0);
+            if (!ev2 || ev2.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+            if (ev2.type === 'tab' && ev2.id) { activeTab = ev2.id; switched = true; }
+            break;
+          }
+        }
+        if (switched || !wxCode) continue;
+
+        prompt({ text: T('微信授权成功，正在登录酷狗…') });
+        try {
+          const oaRes = await fetch('https://api.weixin.qq.com/sns/oauth2/access_token?' + qs({
+            secret: WX_LITE_SECRET, appid: WX_LITE_APPID, code: wxCode, grant_type: 'authorization_code',
+          }), { method: 'POST' });
+          const oa = await oaRes.json();
+          if (!oa?.access_token || !oa?.openid) throw new Error(oa?.errmsg || T('微信授权换取令牌失败'));
+          const dateNow = Date.now();
+          const enc = aesHexKey(JSON.stringify({ access_token: oa.access_token }));
+          const pk = rsaNoPadHex(JSON.stringify({ clienttime_ms: dateNow, key: enc.key }));
+          const { t1, t2 } = kugouLiteT1T2(dateNow);
+          const loginRes = await api('/v6/login_by_openplat', {
+            method: 'POST',
+            router: 'login.user.kugou.com',
+            data: {
+              dev: deviceDev(),
+              force_login: 1,
+              partnerid: 36,
+              clienttime_ms: dateNow,
+              t1,
+              t2,
+              t3: 'MCwwLDAsMCwwLDAsMCwwLDA=',
+              openid: oa.openid,
+              params: enc.hex,
+              pk,
+            },
+          });
+          const parsed = extractKugouLoginResult(loginRes.json, enc.key);
+          if (!parsed.ok) {
+            prompt({ error: parsed.error });
+            const ev2 = await waitNext(0);
+            if (!ev2 || ev2.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+            if (ev2.type === 'tab' && ev2.id) activeTab = ev2.id;
+            continue;
+          }
+          return await finishKugouAuth(parsed.token, parsed.userid);
+        } catch (e) {
+          prompt({ error: String(e?.message || e) });
+          const ev2 = await waitNext(0);
+          if (!ev2 || ev2.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+          if (ev2.type === 'tab' && ev2.id) activeTab = ev2.id;
+          continue;
+        }
+      }
+
+      if (activeTab === 'sms') {
+        smsPrompt();
+        while (Date.now() < deadline && activeTab === 'sms') {
+          const ev = await waitNext(0);
+          if (!ev || ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+          if (ev.type === 'tab' && ev.id) { activeTab = ev.id; break; }
+          const vals = ev.values || {};
+          const mobile = String(vals.mobile || '').trim().replace(/[\s-]+/g, '');
+          if (ev.type === 'action' && ev.id === 'sendCode') {
+            if (!/^\d{6,15}$/.test(mobile)) {
+              smsPrompt({ error: T('请输入正确的手机号') });
+              continue;
+            }
+            smsPrompt({ busy: true, text: T('正在发送短信验证码…') });
+            try {
+              const res = await api('/v7/send_mobile_code', {
+                base: 'https://login.user.kugou.com',
+                method: 'POST',
+                data: { businessid: 5, mobile, plat: 3 },
+              });
+              if (res.json && Number(res.json.status) === 1) {
+                smsCooldownUntil = Date.now() + 60000;
+                smsPrompt({ text: T('验证码已发送，请查收短信') });
+              } else {
+                const msg = String(res.json?.data || res.json?.errmsg || res.json?.error || '').trim();
+                smsPrompt({ error: msg || T('短信验证码发送失败，请稍后重试') });
+              }
+            } catch (e) {
+              smsPrompt({ error: String(e?.message || e) });
+            }
+            continue;
+          }
+          if (ev.type === 'submit') {
+            const code = String(vals.code || '').trim();
+            if (!/^\d{6,15}$/.test(mobile)) { smsPrompt({ error: T('请输入正确的手机号') }); continue; }
+            if (!code) { smsPrompt({ error: T('请输入短信验证码') }); continue; }
+            smsPrompt({ busy: true });
+            try {
+              const dateTime = Date.now();
+              const enc = aesHexKey(JSON.stringify({ mobile, code }));
+              const maskedMobile = mobile.length >= 11 ? (mobile.slice(0, 2) + '*****' + mobile.slice(10, 11)) : mobile;
+              const { t1, t2 } = kugouLiteT1T2(dateTime);
+              const pk = rsaNoPadHex(JSON.stringify({ clienttime_ms: dateTime, key: enc.key }));
+              const res = await api('/v7/login_by_verifycode', {
+                base: 'https://loginserviceretry.kugou.com',
+                method: 'POST',
+                headers: {
+                  'support-calm': '1',
+                  'User-Agent': 'Android16-1070-11440-130-0-LOGIN-wifi',
+                },
+                data: {
+                  plat: 1,
+                  support_multi: 1,
+                  t1,
+                  t2,
+                  clienttime_ms: dateTime,
+                  mobile: maskedMobile,
+                  key: md5(APPID + SALT_LITE + CLIENTVER + dateTime),
+                  pk,
+                  params: enc.hex,
+                  dfid: dfid(),
+                  dev: deviceDev(),
+                  gitversion: '5f0b7c4',
+                },
+              });
+              const parsed = extractKugouLoginResult(res.json, enc.key);
+              if (!parsed.ok) {
+                smsPrompt({ error: parsed.error });
+                continue;
+              }
+              return await finishKugouAuth(parsed.token, parsed.userid);
+            } catch (e) {
+              smsPrompt({ error: String(e?.message || e) });
+            }
+          }
+        }
+        continue;
+      }
+
+      if (activeTab === 'password') {
+        passwordPrompt();
+        while (Date.now() < deadline && activeTab === 'password') {
+          const ev = await waitNext(0);
+          if (!ev || ev.type === 'cancel') throw fail(T('登录已取消'), 'signIn');
+          if (ev.type === 'tab' && ev.id) { activeTab = ev.id; break; }
+          if (ev.type === 'submit') {
+            const vals = ev.values || {};
+            const username = String(vals.username || '').trim();
+            const password = String(vals.password || '');
+            if (!username) { passwordPrompt({ error: T('请输入酷狗账号或手机号') }); continue; }
+            if (!password) { passwordPrompt({ error: T('请输入登录密码') }); continue; }
+            passwordPrompt({ busy: true });
+            try {
+              const dateNow = Date.now();
+              const enc = aesHexKey(JSON.stringify({ pwd: password, code: '', clienttime_ms: dateNow }));
+              const pk = rsaNoPadHex(JSON.stringify({ clienttime_ms: dateNow, key: enc.key }));
+              const { t1, t2 } = kugouLiteT1T2(dateNow);
+              const res = await api('/v9/login_by_pwd', {
+                method: 'POST',
+                router: 'login.user.kugou.com',
+                data: {
+                  plat: 1,
+                  support_multi: 1,
+                  clienttime_ms: dateNow,
+                  t1,
+                  t2,
+                  t3: 'MCwwLDAsMCwwLDAsMCwwLDA=',
+                  dev: deviceDev(),
+                  username,
+                  params: enc.hex,
+                  pk,
+                },
+              });
+              const parsed = extractKugouLoginResult(res.json, enc.key);
+              if (!parsed.ok) {
+                passwordPrompt({ error: parsed.error });
+                continue;
+              }
+              return await finishKugouAuth(parsed.token, parsed.userid);
+            } catch (e) {
+              passwordPrompt({ error: String(e?.message || e) });
+            }
+          }
+        }
+        continue;
+      }
+
+      activeTab = 'qr';
+    }
+    throw fail(T('登录超时，请重试'), 'signIn');
+  } finally {
+    if (interactive) host.signInPrompt();
+  }
 }
 
 export async function signOut() {
