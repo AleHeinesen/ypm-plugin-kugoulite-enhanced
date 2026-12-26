@@ -1,4 +1,15 @@
-# 酷狗音乐 Lite
+# 酷狗音乐 Lite（YesPlayMusic Enhanced 增强版）
+
+> **增强衍生版说明**：本仓库是基于 [lanyi233/ypm-plugin-kugoulite](https://github.com/lanyi233/ypm-plugin-kugoulite) 持续同步上游并深度增强的独立衍生版，配套 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用。
+>
+> - **一键安装**：打开 YesPlayMusic → **设置 → 插件 → 安装插件**，粘贴 `github.com/AleHeinesen/ypm-plugin-kugoulite-enhanced`
+> - **相对上游新增能力**：
+>   - 原始四档音质列表与逐曲目音质探测（标准 128k / 极高 320k / 无损 FLAC / Hi-Res，过滤平台魔法/AI 修复档位，修复安静 Hi-Res 误降级）
+>   - `appid=1005` 主端权限复核，恢复概念版 `old_hide` 误判为不可播的有版权歌曲
+>   - 副歌高潮时间段标记（`chorus`）、歌曲与专辑评论（含楼中楼与热门回退）、歌曲点赞/评论数统计、专辑与歌手简介
+>   - 歌手主页全部歌曲分页（热度/最新排序）、完整专辑分页与可点进列表的每日推荐
+>   - 高清原图封面（三档缩略图 + 原图）、无版权曲目网易云补源、跨源占位加歌（`acceptExternalTracks`）、播放记录上报开关（`reportPlayback`）
+>   - 每日自动同步上游并打包发布 Release（冲突自动建 Issue）
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
