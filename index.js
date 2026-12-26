@@ -3399,7 +3399,10 @@ export async function trackStats({ id }) {
   let cmtCount = 0;
   const cmtJson = cmtRes && cmtRes.json;
   if (cmtJson && typeof cmtJson === 'object') {
-    const v = cmtJson[t.hash] !== undefined ? cmtJson[t.hash] : cmtJson[t.hash.toUpperCase()];
+    const lo = t.hash.toLowerCase();
+    const hi = t.hash.toUpperCase();
+    const v = cmtJson[t.hash] !== undefined ? cmtJson[t.hash]
+      : (cmtJson[lo] !== undefined ? cmtJson[lo] : cmtJson[hi]);
     cmtCount = Math.max(0, Number(v || 0) || 0);
   }
   return { likes, comments: cmtCount };

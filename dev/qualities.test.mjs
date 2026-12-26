@@ -1453,3 +1453,26 @@ test('signIn() supports interactive tab switching to SMS code and password login
     globalThis.fetch = realFetch;
   }
 });
+
+test('trackStats() matches lowercase comment count key for uppercase Kugou hash', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('mget_collect')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { list: [{ count: 12345 }] } }) };
+      }
+      if (u.includes('getcommentsnum')) {
+        return { status: 200, text: async () => JSON.stringify({ b3a52a7a958bf0aed0ebfba2e9a818b7: 714884 }) };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?statslow=' + Date.now());
+    const st = await mod.trackStats({ id: 'B3A52A7A958BF0AED0EBFBA2E9A818B7|0|32100650|269' });
+    assert.equal(st.likes, 12345);
+    assert.equal(st.comments, 714884);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
