@@ -8,7 +8,7 @@
 >   - `appid=1005` 主端权限复核，恢复概念版 `old_hide` 误判为不可播的有版权歌曲
 >   - 副歌高潮时间段标记（`chorus`）、歌曲与专辑评论（含楼中楼与热门回退）、歌曲点赞/评论数统计、专辑与歌手简介
 >   - 歌手主页全部歌曲分页（热度/最新排序）、完整专辑分页与可点进列表的每日推荐
->   - 高清原图封面（三档缩略图 + 原图）、跨源占位加歌（`acceptExternalTracks`，保留任意原音源封面与委托映射）、播放记录上报开关（`reportPlayback`）
+>   - 高清原图封面（三档缩略图 + 原图）、空封面歌单（如「我喜欢」）自动取首曲补图并缓存、歌单完整编辑（名称/简介/标签与云端上传自定义封面）、跨源占位加歌（`acceptExternalTracks`，保留任意原音源封面与委托映射）、播放记录上报开关（`reportPlayback`）
 >   - 每日自动同步上游并打包发布 Release（冲突自动建 Issue）
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
