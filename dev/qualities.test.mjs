@@ -240,142 +240,74 @@ test('road-2 tracker uses per-tier 320k hash from relate_goods instead of downgr
   }
 });
 
-test('neteaseFallback attaches fallback ref, fetches cover via v3 detail, and upgrades legacy cache entries', async () => {
-  const hashNew = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  const hashOld = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
-  const storage = {
-    token: 'tok',
-    userid: '10001',
-    neteaseFallback: {
-      // Legacy cached entry from before cover support (has id, no cover).
-      [hashOld]: { id: 186001, name: '七里香', artist: '周杰伦', duration: 299000, at: Date.now() },
-    },
-  };
-  setupHost(storage, { neteaseFallback: 'true' });
+test('plugin.json no longer requests music.163.com or neteaseFallback setting, and playlist leaves uncopyrighted tracks for host cross-source fallback', async () => {
+  const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
+  assert.deepEqual(m.permissions.network, ['*.kugou.com']);
+  assert.equal(m.settings.some((s) => s.key === 'neteaseFallback'), false);
+
+  const hashUnavail = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const storage = { token: 'tok', userid: '10001' };
+  setupHost(storage, {});
   const realFetch = globalThis.fetch;
-  const searchQueries = [];
-  let detailCalls = 0;
   try {
     globalThis.fetch = async (url) => {
       const u = String(url);
+      if (u.includes('music.163.com')) throw new Error('must not contact music.163.com: ' + u);
       if (u.includes('/v3/get_list_info')) {
-        return {
-          status: 200,
-          text: async () => JSON.stringify({ status: 1, data: [{ name: 'My List', count: 2 }] }),
-        };
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: 'My List', count: 1 }] }) };
       }
       if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
-        return {
-          status: 200,
-          text: async () => JSON.stringify({
-            status: 1,
-            data: { count: 2, songs: [{ fileid: 101 }, { fileid: 102 }] },
-          }),
-        };
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { count: 1, songs: [{ fileid: 101 }] } }) };
       }
       if (u.includes('/v4/get_list_all_file_v3')) {
         return {
           status: 200,
           text: async () => JSON.stringify({
             status: 1,
-            data: {
-              count: 2,
-              info: [
-                { fileid: 101, hash: hashNew, name: '周杰伦 - 晴天.mp3', timelen: 269000 },
-                { fileid: 102, hash: hashOld, name: '周杰伦 - 七里香.mp3', timelen: 299000 },
-              ],
-            },
+            data: { count: 1, info: [{ fileid: 101, hash: hashUnavail, name: '周杰伦 - 晴天.mp3', timelen: 269000 }] },
           }),
         };
       }
-      if (u.includes('/v4/get_list_info')) {
+      if (u.includes('/v2/get_res_privilege/lite')) {
+        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [] }) };
+      }
+      if (u.includes('/v4/get_list_info') || u.includes('/v7/get_all_list')) {
         return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
-      }
-      if (u.includes('music.163.com/api/search/get/web')) {
-        searchQueries.push(new URL(u).searchParams.get('s'));
-        return {
-          status: 200,
-          json: async () => ({
-            result: {
-              songs: [{ id: 186016, name: '晴天', artists: [{ name: '周杰伦' }], duration: 269000 }],
-            },
-          }),
-        };
-      }
-      if (u.includes('music.163.com/api/v3/song/detail')) {
-        detailCalls++;
-        return {
-          status: 200,
-          json: async () => ({
-            code: 200,
-            songs: [
-              { id: 186016, al: { id: 18905, name: '叶惠美', picUrl: 'http://p1.music.126.net/qingtian.jpg' } },
-              { id: 186001, al: { id: 18907, name: '七里香', picUrl: 'https://p1.music.126.net/qilixiang.jpg' } },
-            ],
-          }),
-        };
       }
       throw new Error('unexpected url: ' + u);
     };
 
-    const mod = await import('../index.js?nefb=' + Date.now());
-    const t0 = Date.now();
+    const mod = await import('../index.js?no-nefb=' + Date.now());
     const pl = await mod.playlist({ id: 'collection_3_10001_2_0' });
-    const elapsed = Date.now() - t0;
-    assert.equal(pl.tracks.length, 2);
-    // Playlist returns immediately without waiting for NetEase search; cached legacy entry is already attached.
-    assert.ok(elapsed < 1000);
-    assert.equal(pl.tracks[1].unavailable, undefined);
-    assert.deepEqual(pl.tracks[1].fallback, { source: 'netease', id: '186001' });
-
-    // Wait briefly for the background 6-concurrency fallback worker to finish matching + fetching details.
-    for (let i = 0; i < 40 && (detailCalls < 1 || !storage.neteaseFallback[hashNew]?.albumId); i++) {
-      await sleep(10);
-    }
-    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
-    assert.equal(detailCalls, 1);
-
-    // Second load reuses all cached fallbacks, covers, and albumIds with zero extra NetEase requests.
-    const pl2 = await mod.playlist({ id: 'collection_3_10001_2_0' });
-    assert.deepEqual(searchQueries, ['晴天 周杰伦', '晴天']);
-    assert.equal(detailCalls, 1);
-    const [t1, t2] = pl2.tracks;
-    assert.equal(t1.unavailable, undefined);
-    assert.deepEqual(t1.fallback, { source: 'netease', id: '186016' });
-    assert.equal(t1.album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
-    assert.equal(t1.album.name, '叶惠美');
-    assert.equal(t1.album.id, '18905');
-
-    assert.equal(t2.unavailable, undefined);
-    assert.deepEqual(t2.fallback, { source: 'netease', id: '186001' });
-    assert.equal(t2.album.imageUrl, 'https://p1.music.126.net/qilixiang.jpg');
-    assert.equal(t2.album.name, '七里香');
-    assert.equal(t2.album.id, '18907');
+    assert.equal(pl.tracks.length, 1);
+    assert.equal(pl.tracks[0].unavailable, true);
+    assert.equal(pl.tracks[0].fallback, undefined);
   } finally {
     globalThis.fetch = realFetch;
   }
 });
 
-test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou fallback tracks (Scenario A)', async () => {
+test('addToPlaylist supports externalTracks from any source and backwards-compatible explicit legacy entries', async () => {
   const m = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
   assert.equal(m.acceptExternalTracks, true);
 
-  const hashExisting = 'cccccccccccccccccccccccccccccccc';
+  const hashLegacy = 'cccccccccccccccccccccccccccccccc';
   const storage = {
     token: 'tok',
     userid: '10001',
     neteaseFallback: {
-      [hashExisting]: { id: 186099, name: '夜曲', artist: '周杰伦', cover: 'https://p1.music.126.net/yequ.jpg', duration: 226000, at: Date.now() },
+      [hashLegacy]: { source: 'netease', id: 186099, name: '夜曲', artist: '周杰伦', cover: 'https://p1.music.126.net/yequ.jpg', duration: 226000, explicit: true, at: Date.now() },
     },
   };
-  setupHost(storage, { neteaseFallback: 'false' }); // explicit external tracks must still work even with auto-match off
+  setupHost(storage, {});
   const realFetch = globalThis.fetch;
   const addPayloads = [];
-  const expectedExtHash = crypto.createHash('md5').update('netease:186016').digest('hex');
+  const expectedExtHash = crypto.createHash('md5').update('multisource:qq:001xyz').digest('hex');
 
   try {
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
+      if (u.includes('music.163.com')) throw new Error('must not contact music.163.com: ' + u);
       if (u.includes('/cloudlist.service/v6/add_song')) {
         addPayloads.push(JSON.parse(opts.body));
         return { status: 200, text: async () => JSON.stringify({ status: 1, code: 1 }) };
@@ -406,19 +338,19 @@ test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou
 
     const mod = await import('../index.js?extadd=' + Date.now());
 
-    // Scenario B: add a NetEase-only song directly into a Kugou playlist.
+    // Add a track from another installed plugin (multisource/QQ) directly into a Kugou playlist.
     await mod.addToPlaylist({
       id: 'collection_3_10001_79_0',
       trackIds: [],
       externalTracks: [{
-        source: 'netease',
-        id: '186016',
+        source: 'multisource',
+        id: 'qq:001xyz',
         name: '晴天',
         artists: ['周杰伦'],
         album: '叶惠美',
         albumId: '18905',
         duration: 269000,
-        imageUrl: 'http://p1.music.126.net/qingtian.jpg',
+        imageUrl: 'http://y.gtimg.cn/qingtian.jpg',
       }],
     });
 
@@ -427,24 +359,25 @@ test('addToPlaylist supports externalTracks (Scenario B) and uncopyrighted Kugou
     assert.equal(addPayloads[0].data[0].name, '周杰伦 - 晴天.mp3');
     assert.equal(addPayloads[0].data[0].hash, expectedExtHash.toUpperCase());
     assert.equal(addPayloads[0].data[0].timelen, 269000);
+    assert.equal(globalThis.host.storage.get('externalTracks')[expectedExtHash].source, 'multisource');
 
-    // Reading the playlist back restores cover + fallback without any NetEase network calls.
+    // Reading the playlist back restores cover + fallback without any external network calls.
     const pl = await mod.playlist({ id: 'collection_3_10001_79_0' });
     assert.equal(pl.tracks.length, 1);
     assert.equal(pl.tracks[0].unavailable, undefined);
-    assert.deepEqual(pl.tracks[0].fallback, { source: 'netease', id: '186016' });
-    assert.equal(pl.tracks[0].album.imageUrl, 'https://p1.music.126.net/qingtian.jpg');
+    assert.deepEqual(pl.tracks[0].fallback, { source: 'multisource', id: 'qq:001xyz' });
+    assert.equal(pl.tracks[0].album.imageUrl, 'https://y.gtimg.cn/qingtian.jpg');
     assert.equal(pl.tracks[0].album.name, '叶惠美');
     assert.equal(pl.tracks[0].album.id, '18905');
 
-    // Scenario A: adding an uncopyrighted Kugou track whose hash is in neteaseFallback succeeds without playInfo call.
+    // Adding an existing explicit legacy entry succeeds without playInfo call.
     await mod.addToPlaylist({
       id: 'collection_3_10001_79_0',
-      trackIds: [hashExisting + '|0|0|226'],
+      trackIds: [hashLegacy + '|0|0|226'],
     });
     assert.equal(addPayloads.length, 2);
     assert.equal(addPayloads[1].data[0].name, '周杰伦 - 夜曲');
-    assert.equal(addPayloads[1].data[0].hash, hashExisting.toUpperCase());
+    assert.equal(addPayloads[1].data[0].hash, hashLegacy.toUpperCase());
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -745,38 +678,15 @@ test('comments advance pages via cursor even on short pages, and albumComments/a
   }
 });
 
-test('playlist does not block on slow NetEase fallback searches and album fetches info + pages in parallel', async () => {
-  const hashSlow = 'dddddddddddddddddddddddddddddddd';
-  const storage = { token: 'tok', userid: '10001', neteaseFallback: {} };
-  setupHost(storage, { neteaseFallback: 'true' });
+test('album fetches info and paginated tracks in parallel without touching external fallback APIs', async () => {
+  setupHost({ token: 'tok', userid: '10001' }, {});
   const realFetch = globalThis.fetch;
   let maxAlbumInFlight = 0;
   let curAlbumInFlight = 0;
   try {
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
-      if (u.includes('/v3/get_list_info')) {
-        return { status: 200, text: async () => JSON.stringify({ status: 1, data: [{ name: 'Fast List', count: 1 }] }) };
-      }
-      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
-        return {
-          status: 200,
-          text: async () => JSON.stringify({
-            status: 1,
-            data: {
-              count: 1,
-              songs: [{ hash: hashSlow.toUpperCase(), name: '歌手 - 慢搜歌', privilege: 5, timelen: 200000 }],
-            },
-          }),
-        };
-      }
-      if (u.includes('/v7/get_all_list')) {
-        return { status: 200, text: async () => JSON.stringify({ status: 1, data: { info: [] } }) };
-      }
-      if (u.includes('music.163.com/api/search/get/web')) {
-        await sleep(250);
-        return { status: 200, json: async () => ({ result: { songs: [] } }) };
-      }
+      if (u.includes('music.163.com')) throw new Error('must not contact music.163.com: ' + u);
       if (u.includes('/kmr/v2/albums') || u.includes('/v1/album_audio/lite')) {
         curAlbumInFlight++;
         maxAlbumInFlight = Math.max(maxAlbumInFlight, curAlbumInFlight);
@@ -799,17 +709,9 @@ test('playlist does not block on slow NetEase fallback searches and album fetche
     };
 
     const mod = await import('../index.js?fast=' + Date.now());
-    const t0 = Date.now();
-    const pl = await mod.playlist({ id: 'collection_3_10001_9_0' });
-    const dt = Date.now() - t0;
-    assert.equal(pl.tracks.length, 1);
-    assert.ok(dt < 150, `playlist blocked for ${dt}ms on NetEase search`);
-
     const al = await mod.album({ id: '1' });
     assert.equal(al.tracks.length, 120);
     assert.ok(maxAlbumInFlight >= 2, `expected parallel album requests, max in-flight=${maxAlbumInFlight}`);
-    // Wait for background search to settle so node test runner exits cleanly without dangling timers.
-    await sleep(550);
   } finally {
     globalThis.fetch = realFetch;
   }

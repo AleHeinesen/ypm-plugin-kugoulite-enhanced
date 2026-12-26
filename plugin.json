@@ -11,10 +11,7 @@
   "acceptExternalTracks": true,
   "permissions": {
     "network": [
-      "*.kugou.com",
-      "music.163.com",
-      "*.music.163.com",
-      "*.music.126.net"
+      "*.kugou.com"
     ]
   },
   "qualities": [
@@ -28,13 +25,6 @@
       "key": "autoCheckin",
       "label": "自动签到",
       "help": "应用启动后自动领一次每日会员，之后每 15 分钟检查一次。",
-      "type": "boolean",
-      "default": true
-    },
-    {
-      "key": "neteaseFallback",
-      "label": "网易云补源",
-      "help": "酷狗无版权/下架的占位歌曲，按歌名 + 歌手 + 时长到网易云匹配同一首并补齐封面；已安装网易云插件时自动委托播放以复用会员与全部音质，未安装时回退匿名接口（最高 320k）。",
       "type": "boolean",
       "default": true
     },
