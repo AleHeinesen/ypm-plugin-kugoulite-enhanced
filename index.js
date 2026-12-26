@@ -2719,10 +2719,43 @@ function parseKugouLocation(c) {
   return '';
 }
 
+function parseKugouCommentImages(raw) {
+  const seen = new Set();
+  const out = [];
+  const push = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) push(item);
+      return;
+    }
+    if (typeof val === 'object') {
+      push(val.url || val.pic_url || val.picUrl || val.origin_url || val.imageUrl || val.img);
+      return;
+    }
+    let u = String(val).trim();
+    if (!u) return;
+    if (u.startsWith('//')) u = 'https:' + u;
+    if (!/^https?:\/\//i.test(u)) return;
+    if (seen.has(u)) return;
+    seen.add(u);
+    out.push(u);
+  };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    push(raw.images);
+    push(raw.image);
+    push(raw.pic);
+    push(raw.pic_url);
+  } else {
+    push(raw);
+  }
+  return out;
+}
+
 function mapKugouComment(c, defaultContext) {
   if (!c || typeof c !== 'object') return null;
   const text = String(c.content || '').trim();
-  if (!text) return null;
+  const images = parseKugouCommentImages(c);
+  if (!text && !images.length) return null;
   const likeObj = (c.like && typeof c.like === 'object') ? c.like : {};
   const likes = Number(likeObj.likenum !== undefined ? likeObj.likenum : likeObj.count) || 0;
   const ctx = String(c.special_child_id || defaultContext || '').trim();
@@ -2741,13 +2774,16 @@ function mapKugouComment(c, defaultContext) {
     location: parseKugouLocation(c),
     context: ctx,
   };
+  if (images.length) out.images = images;
   const pcontent = String(c.pcontent || '').trim();
-  if (pcontent || c.puser) {
+  const pimages = parseKugouCommentImages(c.pimages);
+  if (pcontent || c.puser || pimages.length) {
     out.replyTo = {
       id: String(c.pid || ''),
       user: { name: String(c.puser || '') },
       text: pcontent,
     };
+    if (pimages.length) out.replyTo.images = pimages;
   }
   if (Array.isArray(c.replys) && c.replys.length) {
     const subs = [];

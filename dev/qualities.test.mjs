@@ -1357,3 +1357,51 @@ test('main-app appid=1005 backfills missing Kugou cover/album and unlocks status
     globalThis.fetch = realFetch;
   }
 });
+
+test('comments() extracts comment images and preserves image-only comments while ignoring badge icons', async () => {
+  setupHost();
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('m.comment.service.kugou.com')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            count: 2,
+            childrenid: '10086',
+            list: [
+              {
+                id: '501',
+                content: '',
+                user_id: '10',
+                user_name: '发图用户',
+                user_pic: 'http://imge.kugou.com/kugouicon/165/u.jpg',
+                addtimestamp: 1700000000,
+                like: { likenum: 5, haslike: 0 },
+                vinfo: { pic: 'http://imge.kugou.com/badge.png' },
+                images: [
+                  { url: 'https://cmtimgbssdl.cloud.kugou.com/pic1.jpg', width: 800, height: 600 },
+                  { url: 'https://cmtimgbssdl.cloud.kugou.com/pic1.jpg', width: 800, height: 600 },
+                  { url: 'https://cmtimgbssdl.cloud.kugou.com/pic2.gif', width: 200, height: 200 },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?cmtimg=' + Date.now());
+    const page = await mod.comments({ id: 'HASH123|0|0|200', sort: 'hot', offset: 0 });
+    assert.equal(page.comments.length, 1);
+    assert.equal(page.comments[0].text, '');
+    assert.deepEqual(page.comments[0].images, [
+      'https://cmtimgbssdl.cloud.kugou.com/pic1.jpg',
+      'https://cmtimgbssdl.cloud.kugou.com/pic2.gif',
+    ]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
