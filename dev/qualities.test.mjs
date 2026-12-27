@@ -1529,3 +1529,35 @@ test('reorderPlaylists() calls /v1/modify_list_sort for created and collected gr
     globalThis.fetch = realFetch;
   }
 });
+
+test('clearCache moves playlistCovers to unified host.cache, preserves explicit externalTracks, and keeps auth intact', async () => {
+  const storage = {
+    token: 'tok-keep',
+    userid: '10001',
+    playlistCovers: { oldPl: 'https://img/old.jpg' },
+    neteaseFallback: {
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa': { source: 'netease', id: '999', explicit: true, name: 'KeepMe' },
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb': { source: 'netease', id: '888', name: 'DropLegacyAutoFallback' },
+    },
+  };
+  setupHost(storage, {});
+  const cacheFiles = new Map();
+  globalThis.host.cache = {
+    invalidate: () => {},
+    readText: (name) => (cacheFiles.has(name) ? cacheFiles.get(name) : null),
+    write: (name, text) => { cacheFiles.set(name, String(text)); },
+    remove: (name) => { cacheFiles.delete(name); },
+    clear: () => { cacheFiles.clear(); },
+  };
+  const mod = await import('../index.js?clearcache=' + Date.now());
+  const res = await mod.clearCache();
+  assert.equal(res.cleared, true);
+  assert.equal(cacheFiles.size, 0);
+  assert.equal(globalThis.host.storage.get('playlistCovers'), null);
+  assert.equal(globalThis.host.storage.get('neteaseFallback'), null);
+  assert.equal(globalThis.host.storage.get('token'), 'tok-keep');
+  assert.equal(globalThis.host.storage.get('userid'), '10001');
+  const ext = globalThis.host.storage.get('externalTracks');
+  assert.ok(ext && ext['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
+  assert.equal(ext['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], undefined);
+});

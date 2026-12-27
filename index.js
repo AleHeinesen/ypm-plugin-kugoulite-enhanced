@@ -1286,10 +1286,76 @@ async function dailySongs() {
 }
 
 const PLAYLIST_COVERS_KEY = 'playlistCovers';
+const PLAYLIST_COVERS_FILE = 'playlist-covers.json';
+const PLAYLIST_COVERS_LIMIT = 500;
+let playlistCoversCache = null;
+
+function cacheStoreApi() {
+  return typeof host !== 'undefined' && host && host.cache &&
+    typeof host.cache.readText === 'function' && typeof host.cache.write === 'function'
+    ? host.cache : null;
+}
+
+function trimCoverMap(map) {
+  const keys = Object.keys(map);
+  if (keys.length <= PLAYLIST_COVERS_LIMIT) return map;
+  const trimmed = {};
+  for (const k of keys.slice(keys.length - PLAYLIST_COVERS_LIMIT)) {
+    trimmed[k] = map[k];
+  }
+  return trimmed;
+}
+
+function cleanupLegacyKugouStorage() {
+  try {
+    const legacy = load(LEGACY_FALLBACK_KEY, null);
+    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
+      if (legacy !== null) host.storage.remove(LEGACY_FALLBACK_KEY);
+      return;
+    }
+    // Preserve user-explicit external playlist track entries by migrating them
+    // into externalTracks before dropping stale auto-fallback entries.
+    const cur = load(EXTERNAL_TRACKS_KEY, {});
+    const merged = cur && typeof cur === 'object' && !Array.isArray(cur) ? Object.assign({}, cur) : {};
+    let hadExplicit = false;
+    for (const [k, v] of Object.entries(legacy)) {
+      if (v && v.explicit && v.id) {
+        const key = String(k).toLowerCase();
+        if (!merged[key]) merged[key] = v;
+        hadExplicit = true;
+      }
+    }
+    if (hadExplicit) save(EXTERNAL_TRACKS_KEY, merged);
+    host.storage.remove(LEGACY_FALLBACK_KEY);
+  } catch (e) { /* 忽略 */ }
+}
 
 function playlistCoverMap() {
-  const v = load(PLAYLIST_COVERS_KEY, {});
-  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  if (playlistCoversCache) return playlistCoversCache;
+  cleanupLegacyKugouStorage();
+  const cache = cacheStoreApi();
+  let map = {};
+  if (cache) {
+    try {
+      const raw = cache.readText(PLAYLIST_COVERS_FILE);
+      if (raw && raw.trim()) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+      }
+    } catch (e) { /* 忽略损坏缓存 */ }
+    // Migrate legacy playlistCovers out of storage.json into unified plugin cache.
+    const legacy = load(PLAYLIST_COVERS_KEY, null);
+    if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+      map = Object.assign({}, legacy, map);
+      try { cache.write(PLAYLIST_COVERS_FILE, JSON.stringify(trimCoverMap(map))); } catch (e) { /* 忽略 */ }
+      try { host.storage.remove(PLAYLIST_COVERS_KEY); } catch (e) { /* 忽略 */ }
+    }
+  } else {
+    const v = load(PLAYLIST_COVERS_KEY, {});
+    map = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  }
+  playlistCoversCache = trimCoverMap(map);
+  return playlistCoversCache;
 }
 
 function rememberPlaylistCover(id, cover) {
@@ -1298,8 +1364,17 @@ function rememberPlaylistCover(id, cover) {
   if (!pid || !url) return;
   const map = playlistCoverMap();
   if (map[pid] === url) return;
+  // Re-insert so recently touched playlists stay at the tail for LRU eviction.
+  delete map[pid];
   map[pid] = url;
-  save(PLAYLIST_COVERS_KEY, map);
+  const bounded = trimCoverMap(map);
+  playlistCoversCache = bounded;
+  const cache = cacheStoreApi();
+  if (cache) {
+    try { cache.write(PLAYLIST_COVERS_FILE, JSON.stringify(bounded)); } catch (e) { /* 忽略 */ }
+  } else {
+    save(PLAYLIST_COVERS_KEY, bounded);
+  }
 }
 
 function firstTrackCover(tracks) {
@@ -4035,4 +4110,16 @@ export async function menuAction({ id }) {
   if (ck.claimed) return { toast: T('签到成功') + '，' + days };
   if (ck.signed) return { toast: T('今天已经签过了') + '，' + days };
   return { toast: T('签到失败，请稍后再试') };
+}
+
+export async function clearCache() {
+  dailySongsCache = null;
+  playlistCoversCache = null;
+  const cache = cacheStoreApi();
+  if (cache && typeof cache.clear === 'function') {
+    try { cache.clear(); } catch (e) { /* 忽略 */ }
+  }
+  try { host.storage.remove(PLAYLIST_COVERS_KEY); } catch (e) { /* 忽略 */ }
+  cleanupLegacyKugouStorage();
+  return { cleared: true };
 }
