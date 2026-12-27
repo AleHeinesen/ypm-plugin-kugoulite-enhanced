@@ -3852,6 +3852,51 @@ export async function movePlaylistTrack({ id, from, to }) {
   if (!okRes(r)) throw fail(T('排序失败，请稍后再试'));
 }
 
+export async function reorderPlaylists({ ids = [], mine = true } = {}) {
+  needLogin();
+  const type = mine ? 0 : 1;
+  const all = await allLists(true);
+  const group = (all.lists || []).filter((x) => Number(x.type || 0) === type && Number(x.listid || 0) > 0);
+  if (group.length <= 1) return;
+
+  const fixed = group.filter((x) => Number(x.is_def || 0) > 0);
+  const movable = group.filter((x) => Number(x.is_def || 0) === 0);
+  const byListId = new Map(movable.map((x) => [Number(x.listid), x]));
+
+  const ordered = [...fixed];
+  const used = new Set(fixed.map((x) => Number(x.listid)));
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    const lid = listIdOf(raw) || (Number.isFinite(Number(raw)) ? Number(raw) : 0);
+    if (lid > 0 && byListId.has(lid) && !used.has(lid)) {
+      ordered.push(byListId.get(lid));
+      used.add(lid);
+    }
+  }
+  for (const x of movable) {
+    const lid = Number(x.listid);
+    if (!used.has(lid)) {
+      ordered.push(x);
+      used.add(lid);
+    }
+  }
+  if (ordered.length <= 1) return;
+
+  const data = ordered.map((x, idx) => ({
+    listid: Number(x.listid),
+    type,
+    sort: idx,
+  }));
+  const a = auth();
+  const r = await cloudCall('/v1/modify_list_sort', {
+    total_ver: Number(all.totalVer || 0),
+    data,
+  }, {
+    params: { token: a.token, userid: meId(), last_time: nowSec(), last_area: 'gztx' },
+  });
+  if (!okRes(r)) throw fail(T('排序失败，请稍后再试'));
+  resetListCaches();
+}
+
 // 收藏状态在界面里是按「我的歌单里有没有指向它」算的，所以这里也按同一个口径找。
 // 先认来源 gid（收藏来的歌单一定带 list_create_gid），再退回按 listid 找自己的歌单：
 // 反过来的话，别人的 listid 正好撞上自己某个歌单时会被误判成已收藏。

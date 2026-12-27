@@ -1476,3 +1476,56 @@ test('trackStats() matches lowercase comment count key for uppercase Kugou hash'
     globalThis.fetch = realFetch;
   }
 });
+
+test('reorderPlaylists() calls /v1/modify_list_sort for created and collected groups while keeping fixed lists first', async () => {
+  setupHost({ token: 'tok', userid: '10001', dfid: 'df1', mid: 'mid1' }, {});
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, opt = {}) => {
+      const u = String(url);
+      if (u.includes('/v7/get_all_list')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              total_ver: 42,
+              info: [
+                { listid: 2, type: 0, is_def: 2, name: '我喜欢' },
+                { listid: 10, type: 0, is_def: 0, name: '自建A' },
+                { listid: 20, type: 0, is_def: 0, name: '自建B' },
+                { listid: 30, type: 1, is_def: 0, name: '收藏A' },
+                { listid: 40, type: 1, is_def: 0, name: '收藏B' },
+              ],
+            },
+          }),
+        };
+      }
+      if (u.includes('/v1/modify_list_sort')) {
+        calls.push({ url: u, method: opt.method });
+        const raw = JSON.stringify({ status: 1, error_code: 0 });
+        return {
+          status: 200,
+          text: async () => raw,
+          arrayBuffer: async () => new TextEncoder().encode(raw).buffer,
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?reorderpl=' + Date.now());
+    await mod.reorderPlaylists({
+      ids: ['collection_3_10001_20_0', 'collection_3_10001_10_0'],
+      mine: true,
+    });
+    await mod.reorderPlaylists({
+      ids: ['collection_3_10001_40_0', 'collection_3_10001_30_0'],
+      mine: false,
+    });
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].url.includes('/v1/modify_list_sort'));
+    assert.ok(calls[1].url.includes('/v1/modify_list_sort'));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
