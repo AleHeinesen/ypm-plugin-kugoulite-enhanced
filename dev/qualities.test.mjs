@@ -1561,3 +1561,83 @@ test('clearCache moves playlistCovers to unified host.cache, preserves explicit 
   assert.ok(ext && ext['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
   assert.equal(ext['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], undefined);
 });
+
+test('addToPlaylist persists artistItems with IDs and playlist() restores them while overriding bogus Kugou album metadata', async () => {
+  const storage = { token: 'tok', userid: '10001' };
+  setupHost(storage, {});
+  const realFetch = globalThis.fetch;
+  let savedHash = '';
+  try {
+    globalThis.fetch = async (url, opt = {}) => {
+      const u = String(url);
+      if (u.includes('/v3/get_list_info')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: [{ global_collection_id: 'collection_3_10001_5_0', name: '国风', count: 1 }],
+          }),
+        };
+      }
+      if (u.includes('/v7/get_all_list')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: { info: [{ listid: 5, type: 0, is_def: 0, name: '国风', count: 1 }] },
+          }),
+        };
+      }
+      if (u.includes('/cloudlist.service/v6/add_song')) {
+        const body = JSON.parse(opt.body || '{}');
+        savedHash = String(body.data[0].hash || '').toLowerCase();
+        return { status: 200, text: async () => JSON.stringify({ status: 1, error_code: 0 }) };
+      }
+      if (u.includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              count: 1,
+              songs: [{
+                hash: savedHash.toUpperCase(),
+                name: 'WrongArtist - WrongTitle.mp3',
+                album_id: 999999,
+                albuminfo: { id: 999999, name: 'WrongAlbum' },
+                timelen: 144000,
+              }],
+            },
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?extartists=' + Date.now());
+    await mod.addToPlaylist({
+      id: 'collection_3_10001_5_0',
+      trackIds: [],
+      externalTracks: [{
+        source: 'netease',
+        id: '2007733647',
+        name: '精卫琵琶版',
+        artists: ['Jakub狗子哥'],
+        artistItems: [{ id: '32977699', name: 'Jakub狗子哥' }],
+        album: '精卫',
+        albumId: '156739918',
+        duration: 144000,
+        imageUrl: 'https://p1.music.126.net/cover.jpg',
+      }],
+    });
+    const pl = await mod.playlist({ id: 'collection_3_10001_5_0' });
+    assert.equal(pl.tracks.length, 1);
+    const tr = pl.tracks[0];
+    assert.equal(tr.name, '精卫琵琶版');
+    assert.deepEqual(tr.fallback, { source: 'netease', id: '2007733647' });
+    assert.deepEqual(tr.artists, [{ id: '32977699', name: 'Jakub狗子哥', imageUrl: '' }]);
+    assert.equal(tr.album.id, '156739918');
+    assert.equal(tr.album.name, '精卫');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

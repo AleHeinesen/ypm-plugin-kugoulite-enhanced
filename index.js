@@ -1121,19 +1121,30 @@ function applyExternalTrackMeta(t, hit) {
   delete t.unavailable;
   const src = String(hit.source || 'netease').trim() || 'netease';
   t.fallback = { source: src, id: String(hit.id) };
-  if (hit.name && /\.[A-Za-z0-9]{2,5}$/.test(String(t.name || ''))) {
-    t.name = hit.name;
+  if (hit.name) {
+    t.name = String(hit.name).trim();
   }
+  if (Array.isArray(hit.artistItems) && hit.artistItems.length) {
+    t.artists = hit.artistItems
+      .filter((a) => a && String(a.name || '').trim())
+      .map((a) => ({ id: String(a.id || '').trim(), name: String(a.name || '').trim(), imageUrl: '' }));
+  } else if (hit.artist && (!Array.isArray(t.artists) || !t.artists.length || t.artists.every((a) => !a || !a.id))) {
+    t.artists = String(hit.artist)
+      .split(/[、/]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((name) => ({ id: '', name, imageUrl: '' }));
+  }
+  if (!t.album || typeof t.album !== 'object') t.album = { id: '', name: '', imageUrl: '' };
   if (hit.cover) {
-    if (!t.album || typeof t.album !== 'object') t.album = { id: '', name: '', imageUrl: '' };
     t.album.imageUrl = hit.cover;
     delete t.album.images;
   }
-  if (hit.album && t.album && !t.album.name) {
-    t.album.name = hit.album;
+  if (hit.album) {
+    t.album.name = String(hit.album).trim();
   }
-  if (hit.albumId && t.album && !t.album.id) {
-    t.album.id = String(hit.albumId);
+  if (hit.albumId) {
+    t.album.id = String(hit.albumId).trim();
   }
 }
 
@@ -3814,9 +3825,15 @@ export async function addToPlaylist({ id, trackIds, externalTracks }) {
     const title = String(ext.name || '').trim();
     if (!src || !extId || !title) continue;
     const hash = md5(src + ':' + extId).toLowerCase();
-    const artists = Array.isArray(ext.artists)
-      ? ext.artists.map((s) => String(s || '').trim()).filter(Boolean)
-      : [];
+    const rawArtistItems = Array.isArray(ext.artistItems) ? ext.artistItems : [];
+    const artistItems = rawArtistItems
+      .filter((a) => a && typeof a === 'object' && String(a.name || '').trim())
+      .map((a) => ({ id: String(a.id || '').trim(), name: String(a.name || '').trim() }));
+    const artists = artistItems.length
+      ? artistItems.map((a) => a.name)
+      : (Array.isArray(ext.artists)
+        ? ext.artists.map((s) => String(s || '').trim()).filter(Boolean)
+        : []);
     const artistStr = artists.join('、');
     const fullName = artistStr ? artistStr + ' - ' + title : title;
     const durMs = Math.max(0, Math.round(Number(ext.duration || 0)));
@@ -3841,6 +3858,7 @@ export async function addToPlaylist({ id, trackIds, externalTracks }) {
         id: extId,
         name: title,
         artist: artistStr,
+        artistItems,
         album: String(ext.album || '').trim(),
         albumId: String(ext.albumId || '').trim(),
         cover: /^https?:\/\//i.test(cover) ? cover : '',
