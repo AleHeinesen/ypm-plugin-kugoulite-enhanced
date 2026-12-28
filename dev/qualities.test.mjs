@@ -1530,6 +1530,49 @@ test('reorderPlaylists() calls /v1/modify_list_sort for created and collected gr
   }
 });
 
+test('playlists() sorts Kugou cloud lists by server sort field instead of listid order', async () => {
+  setupHost({ token: 'tok', userid: '10001', dfid: 'df1', mid: 'mid1' }, {});
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/v7/get_all_list')) {
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 1,
+            data: {
+              total_ver: 99,
+              info: [
+                { listid: 1, type: 0, is_def: 1, sort: 0, name: '默认收藏', pic: 'https://img/1.jpg' },
+                { listid: 2, type: 0, is_def: 2, sort: 1, name: '我喜欢', pic: 'https://img/2.jpg' },
+                { listid: 4, type: 0, is_def: 0, sort: 3, name: 'ACG', pic: 'https://img/4.jpg' },
+                { listid: 5, type: 0, is_def: 0, sort: 4, name: '国风', pic: 'https://img/5.jpg' },
+                { listid: 8, type: 0, is_def: 0, sort: 2, name: '(づ￣ 3￣)づ', pic: 'https://img/8.jpg' },
+                { listid: 30, type: 1, is_def: 0, sort: 1, name: '收藏B', pic: 'https://img/30.jpg' },
+                { listid: 40, type: 1, is_def: 0, sort: 0, name: '收藏A', pic: 'https://img/40.jpg' },
+              ],
+            },
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + u);
+    };
+    const mod = await import('../index.js?sortpl=' + Date.now());
+    const list = await mod.playlists();
+    assert.deepEqual(
+      list.filter((p) => p.mine).map((p) => p.name),
+      ['默认收藏', '我喜欢', '(づ￣ 3￣)づ', 'ACG', '国风'],
+    );
+    assert.deepEqual(
+      list.filter((p) => !p.mine).map((p) => p.name),
+      ['收藏A', '收藏B'],
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('clearCache moves playlistCovers to unified host.cache, preserves explicit externalTracks, and keeps auth intact', async () => {
   const storage = {
     token: 'tok-keep',

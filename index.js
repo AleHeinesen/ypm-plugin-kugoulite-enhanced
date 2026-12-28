@@ -1396,11 +1396,33 @@ function firstTrackCover(tracks) {
   return '';
 }
 
+function sortCloudLists(lists) {
+  if (!Array.isArray(lists) || lists.length <= 1) return Array.isArray(lists) ? lists : [];
+  return lists
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const ta = Number(a.item && a.item.type || 0);
+      const tb = Number(b.item && b.item.type || 0);
+      if (ta !== tb) return ta - tb;
+      const fa = Number(a.item && a.item.is_def || 0) > 0 ? 0 : 1;
+      const fb = Number(b.item && b.item.is_def || 0) > 0 ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      const sa = a.item && a.item.sort !== undefined && a.item.sort !== null && a.item.sort !== '' ? Number(a.item.sort) : NaN;
+      const sb = b.item && b.item.sort !== undefined && b.item.sort !== null && b.item.sort !== '' ? Number(b.item.sort) : NaN;
+      const aValid = Number.isFinite(sa);
+      const bValid = Number.isFinite(sb);
+      if (aValid && bValid && sa !== sb) return sa - sb;
+      if (aValid !== bValid) return aValid ? -1 : 1;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.item);
+}
+
 async function myPlaylists() {
   const a = auth();
   const all = await allLists(true);
   const coverCache = playlistCoverMap();
-  const out = all.lists.map((x) => {
+  const out = sortCloudLists(all.lists).map((x) => {
     const p = toPlaylist(x);
     // 歌单 id 一律用自己这一侧的 listid，写操作（改名/删除/加歌）都靠它定位。
     p.id = 'collection_3_' + a.userid + '_' + Number(x.listid || 0) + '_0';
@@ -3949,7 +3971,7 @@ export async function reorderPlaylists({ ids = [], mine = true } = {}) {
   needLogin();
   const type = mine ? 0 : 1;
   const all = await allLists(true);
-  const group = (all.lists || []).filter((x) => Number(x.type || 0) === type && Number(x.listid || 0) > 0);
+  const group = sortCloudLists(all.lists || []).filter((x) => Number(x.type || 0) === type && Number(x.listid || 0) > 0);
   if (group.length <= 1) return;
 
   const fixed = group.filter((x) => Number(x.is_def || 0) > 0);
