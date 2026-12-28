@@ -1307,66 +1307,65 @@ function cacheStoreApi() {
     ? host.cache : null;
 }
 
-function trimCoverMap(map) {
-  const keys = Object.keys(map);
-  if (keys.length <= PLAYLIST_COVERS_LIMIT) return map;
-  const trimmed = {};
-  for (const k of keys.slice(keys.length - PLAYLIST_COVERS_LIMIT)) {
-    trimmed[k] = map[k];
-  }
-  return trimmed;
+function persistCovers(map, cache) {
+  // JSON object keys reorder integer IDs. Pairs preserve access order across restarts.
+  const pairs = Array.from(map.entries());
+  if (cache) cache.write(PLAYLIST_COVERS_FILE, JSON.stringify(pairs));
+  else host.storage.set(PLAYLIST_COVERS_KEY, pairs);
 }
 
 function cleanupLegacyKugouStorage() {
-  try {
-    const legacy = load(LEGACY_FALLBACK_KEY, null);
-    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
-      if (legacy !== null) host.storage.remove(LEGACY_FALLBACK_KEY);
+  const legacy = host.storage.get(LEGACY_FALLBACK_KEY);
+  if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return;
+  const entries = Object.entries(legacy).filter(([, v]) => v && v.explicit && v.id);
+  if (entries.length) {
+    const current = host.storage.get(EXTERNAL_TRACKS_KEY);
+    if (current != null && (typeof current !== 'object' || Array.isArray(current))) return;
+    const merged = Object.assign({}, current);
+    for (const [k, v] of entries) {
+      const key = String(k).toLowerCase();
+      if (!merged[key]) merged[key] = v;
+    }
+    // Migrate explicit entries without counting two copies against the quota.
+    if (typeof host.storage.replace === 'function') {
+      host.storage.replace(LEGACY_FALLBACK_KEY, EXTERNAL_TRACKS_KEY, merged);
       return;
     }
-    // Preserve user-explicit external playlist track entries by migrating them
-    // into externalTracks before dropping stale auto-fallback entries.
-    const cur = load(EXTERNAL_TRACKS_KEY, {});
-    const merged = cur && typeof cur === 'object' && !Array.isArray(cur) ? Object.assign({}, cur) : {};
-    let hadExplicit = false;
-    for (const [k, v] of Object.entries(legacy)) {
-      if (v && v.explicit && v.id) {
-        const key = String(k).toLowerCase();
-        if (!merged[key]) merged[key] = v;
-        hadExplicit = true;
-      }
-    }
-    if (hadExplicit) save(EXTERNAL_TRACKS_KEY, merged);
-    host.storage.remove(LEGACY_FALLBACK_KEY);
-  } catch (e) { /* 忽略 */ }
+    // Older hosts still read both formats. A failed write must leave the source intact.
+    host.storage.set(EXTERNAL_TRACKS_KEY, merged);
+  }
+  host.storage.remove(LEGACY_FALLBACK_KEY);
 }
 
 function playlistCoverMap() {
   if (playlistCoversCache) return playlistCoversCache;
-  cleanupLegacyKugouStorage();
+  try { cleanupLegacyKugouStorage(); } catch (_) { /* Both formats remain readable. */ }
   const cache = cacheStoreApi();
-  let map = {};
-  if (cache) {
-    try {
-      const raw = cache.readText(PLAYLIST_COVERS_FILE);
-      if (raw && raw.trim()) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
-      }
-    } catch (e) { /* 忽略损坏缓存 */ }
-    // Migrate legacy playlistCovers out of storage.json into unified plugin cache.
-    const legacy = load(PLAYLIST_COVERS_KEY, null);
-    if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
-      map = Object.assign({}, legacy, map);
-      try { cache.write(PLAYLIST_COVERS_FILE, JSON.stringify(trimCoverMap(map))); } catch (e) { /* 忽略 */ }
-      try { host.storage.remove(PLAYLIST_COVERS_KEY); } catch (e) { /* 忽略 */ }
+  const map = new Map();
+  function merge(value) {
+    if (!value || typeof value !== 'object') return;
+    for (const pair of Array.isArray(value) ? value : Object.entries(value)) {
+      if (!Array.isArray(pair) || typeof pair[1] !== 'string') continue;
+      const key = String(pair[0]);
+      map.delete(key);
+      map.set(key, pair[1]);
     }
-  } else {
-    const v = load(PLAYLIST_COVERS_KEY, {});
-    map = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
   }
-  playlistCoversCache = trimCoverMap(map);
-  return playlistCoversCache;
+  const legacy = load(PLAYLIST_COVERS_KEY, null);
+  merge(legacy);
+  if (cache) {
+    try { merge(JSON.parse(cache.readText(PLAYLIST_COVERS_FILE) || 'null')); } catch (_) {}
+  }
+  const oversized = map.size > PLAYLIST_COVERS_LIMIT;
+  while (map.size > PLAYLIST_COVERS_LIMIT) map.delete(map.keys().next().value);
+  if ((legacy && cache) || oversized) {
+    try {
+      persistCovers(map, cache);
+      if (cache && legacy) host.storage.remove(PLAYLIST_COVERS_KEY);
+    } catch (_) { /* Retry migration on the next load. */ }
+  }
+  playlistCoversCache = map;
+  return map;
 }
 
 function rememberPlaylistCover(id, cover) {
@@ -1374,18 +1373,10 @@ function rememberPlaylistCover(id, cover) {
   const url = String(cover || '').trim();
   if (!pid || !url) return;
   const map = playlistCoverMap();
-  if (map[pid] === url) return;
-  // Re-insert so recently touched playlists stay at the tail for LRU eviction.
-  delete map[pid];
-  map[pid] = url;
-  const bounded = trimCoverMap(map);
-  playlistCoversCache = bounded;
-  const cache = cacheStoreApi();
-  if (cache) {
-    try { cache.write(PLAYLIST_COVERS_FILE, JSON.stringify(bounded)); } catch (e) { /* 忽略 */ }
-  } else {
-    save(PLAYLIST_COVERS_KEY, bounded);
-  }
+  map.delete(pid);
+  map.set(pid, url);
+  if (map.size > PLAYLIST_COVERS_LIMIT) map.delete(map.keys().next().value);
+  try { persistCovers(map, cacheStoreApi()); } catch (_) { /* Optional cache. */ }
 }
 
 function firstTrackCover(tracks) {
@@ -1422,6 +1413,7 @@ async function myPlaylists() {
   const a = auth();
   const all = await allLists(true);
   const coverCache = playlistCoverMap();
+  let touched = false;
   const out = sortCloudLists(all.lists).map((x) => {
     const p = toPlaylist(x);
     // 歌单 id 一律用自己这一侧的 listid，写操作（改名/删除/加歌）都靠它定位。
@@ -1435,13 +1427,20 @@ async function myPlaylists() {
     p.saved = Number(x.type || 0) === 1;
     // 默认收藏（is_def=1）和「我喜欢」（is_def=2）不能改名、不能删。
     p.fixed = Number(x.is_def || 0) > 0;
-    if (!p.imageUrl && coverCache[p.id]) {
-      p.imageUrl = coverCache[p.id];
+    if (!p.imageUrl && coverCache.has(p.id)) {
+      p.imageUrl = coverCache.get(p.id);
+      coverCache.delete(p.id);
+      coverCache.set(p.id, p.imageUrl);
+      touched = true;
       const set = imgSet(p.imageUrl);
       if (set) p.images = set;
     }
     return p;
   }).filter((p) => p.name);
+
+  if (touched) {
+    try { persistCovers(coverCache, cacheStoreApi()); } catch (_) { /* Optional cache. */ }
+  }
 
   // 为封面为空且有歌的自建歌单（如「我喜欢」）并发拉取第 1 首曲目补齐封面，消除黑框占位。
   const missing = out.filter((p) => !p.imageUrl && p.trackCount > 0).slice(0, 6);
@@ -3914,7 +3913,7 @@ export async function addToPlaylist({ id, trackIds, externalTracks }) {
       if (TRACK_META.size > 2000) TRACK_META.clear();
       TRACK_META.set(item.hash, item.fullName);
     }
-    save(EXTERNAL_TRACKS_KEY, map);
+    host.storage.set(EXTERNAL_TRACKS_KEY, map);
   }
   resetListCaches();
 }
@@ -4153,13 +4152,14 @@ export async function menuAction({ id }) {
 }
 
 export async function clearCache() {
+  resetListCaches();
   dailySongsCache = null;
   playlistCoversCache = null;
   const cache = cacheStoreApi();
   if (cache && typeof cache.clear === 'function') {
-    try { cache.clear(); } catch (e) { /* 忽略 */ }
+    cache.clear();
   }
-  try { host.storage.remove(PLAYLIST_COVERS_KEY); } catch (e) { /* 忽略 */ }
+  host.storage.remove(PLAYLIST_COVERS_KEY);
   cleanupLegacyKugouStorage();
   return { cleared: true };
 }

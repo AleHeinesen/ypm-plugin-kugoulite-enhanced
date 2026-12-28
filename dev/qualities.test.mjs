@@ -1684,3 +1684,49 @@ test('addToPlaylist persists artistItems with IDs and playlist() restores them w
     globalThis.fetch = realFetch;
   }
 });
+
+test('cache migration never drops explicit aliases if storage refuses a write', async () => {
+  const aliases = { abc: { explicit: true, id: '123' } };
+  setupHost({ neteaseFallback: aliases });
+  host.storage.set = () => { throw Error('storage is full'); };
+  const mod = await import('../index.js?migration-failed');
+  await assert.rejects(mod.clearCache(), /storage is full/);
+  assert.deepEqual(host.storage.get('neteaseFallback'), aliases);
+});
+
+test('cover eviction uses access order even for numeric IDs and after reload', async () => {
+  setupHost();
+  let saved;
+  host.cache = { readText: () => saved, write: (_, text) => { saved = text; } };
+  const code = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8') + '\nexport { rememberPlaylistCover, playlistCoverMap };';
+  const load = (id) => import('data:text/javascript;base64,' + Buffer.from(code).toString('base64') + '#' + id);
+  const m = await load(1);
+  for (let i = 2; i <= 501; i++) m.rememberPlaylistCover(i, 'a');
+  m.rememberPlaylistCover(2, 'a');
+  (await load(2)).rememberPlaylistCover(1, 'b');
+  const result = (await load(3)).playlistCoverMap();
+  const covers = result instanceof Map ? Object.fromEntries(result) : result;
+  assert.equal(covers[1], 'b');
+  assert.equal(covers[2], 'a');
+  assert.equal(covers[3], undefined);
+  assert.equal(Object.keys(covers).length, 500);
+});
+
+test('migration commits the merged aliases in one replacement when supported', async () => {
+  setupHost({ neteaseFallback: { ABC: { explicit: true, id: '1' } }, externalTracks: { def: { explicit: true, id: '2' } } });
+  const { set, remove } = host.storage;
+  let replacements = 0;
+  host.storage.replace = (from, to, value) => {
+    assert.equal(from, 'neteaseFallback');
+    assert.equal(to, 'externalTracks');
+    replacements++;
+    set(to, value);
+    remove(from);
+  };
+  host.storage.set = () => { throw Error('temporary duplicate would exceed quota'); };
+  const mod = await import('../index.js?atomic-migration');
+  await mod.clearCache();
+  assert.equal(replacements, 1);
+  assert.equal(host.storage.get('neteaseFallback'), null);
+  assert.deepEqual(Object.keys(host.storage.get('externalTracks')).sort(), ['abc', 'def']);
+});
