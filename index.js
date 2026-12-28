@@ -495,7 +495,12 @@ async function api(path, opt) {
   if (body) headers['content-type'] = 'application/json';
   if (o.bodyBytes) headers['content-type'] = 'application/json;charset=utf-8';
   const url = o.base + path + '?' + qs(p);
-  const res = await fetch(url, { method: o.method, headers, body: send });
+  const remaining = Number.isFinite(o.deadline) ? o.deadline - Date.now() : undefined;
+  if (remaining <= 0) throw new Error('deadline exceeded');
+  const timeout = remaining ? AbortSignal.timeout(Math.min(20000, remaining)) : undefined;
+  const signal = o.signal && timeout ? AbortSignal.any([o.signal, timeout]) : o.signal || timeout;
+  if (signal?.aborted) throw signal.reason;
+  const res = await fetch(url, { method: o.method, headers, body: send, signal });
   let text;
   if (o.decrypt) {
     // 响应也是密文，用同一个 key/iv 解；解不开就当明文读。
@@ -577,16 +582,17 @@ function trackArtists(raw) {
   if (!out.length) for (const a of raw.Singers || []) add(a.id, a.name, a.img);
   if (!out.length) {
     const names = String(pick(raw, 'author_name', 'SingerName', 'singername') || '');
-    for (const n of names.split(/[、,，/&]|\s+feat\.?\s+/i)) add('', n);
+    for (const n of names.split(/[、,，]|\s+[\/&]\s+|\s+feat\.?\s+/i)) add('', n);
   }
   return out;
 }
 
 function trackDuration(raw, info) {
-  const values = [info.duration, raw.timelen, raw.timelength, raw.time_length, raw.Duration, raw.duration];
-  for (const v of values) {
-    const n = Number(v || 0);
-    if (n > 0) return n > 10000 ? Math.round(n) : Math.round(n * 1000);
+  for (const ms of [raw.timelen, raw.timelength, raw.time_length, info.duration]) {
+    if (Number(ms) > 0) return Math.round(Number(ms));
+  }
+  for (const seconds of [raw.Duration, raw.duration]) {
+    if (Number(seconds) > 0) return Math.round(Number(seconds) * 1000);
   }
   return 0;
 }
@@ -702,6 +708,11 @@ function toTrack(raw) {
     url: 'https://www.kugou.com/song/#hash=' + hash + '&album_id=' + albumId,
     added,
   };
+  const trackNo = Number(raw.track_no ?? raw.TrackNo);
+  const disc = Number(raw.disc_no ?? raw.DiscNo);
+  if (trackNo > 0) track.trackNo = trackNo;
+  if (disc > 0) track.disc = disc;
+  if (raw.isrc || raw.ISRC) track.isrc = String(raw.isrc || raw.ISRC);
   // 酷狗搜索/专辑接口中 Privilege === 5 表示无版权不可播放；保留显示以便加入歌单或换源播放。
   if (priv === 5) track.unavailable = true;
   return track;
@@ -806,8 +817,9 @@ function toPlaylist(raw) {
 }
 
 // ── 接口封装 ──────────────────────────────────────────────
-async function searchSongs(keyword, page, pagesize) {
+async function searchSongs(keyword, page, pagesize, deadline, signal) {
   const r = await api('/v2/search/song', {
+    deadline, signal,
     base: 'https://complexsearch.kugou.com',
     router: 'complexsearch.kugou.com',
     params: {
@@ -815,16 +827,19 @@ async function searchSongs(keyword, page, pagesize) {
       platform: 'AndroidFilter', iscorrection: 1, privilegefilter: 0, area_code: 1, dopicfull: 1, clientver: 201,
     },
   });
+  if (r.status !== 200 || !r.json?.data) throw new Error('search HTTP ' + r.status);
   const data = (r.json && r.json.data) || {};
   return { lists: data.lists || [], total: Number(data.total || 0) };
 }
 
-async function searchAlbums(keyword, page, pagesize) {
+async function searchAlbums(keyword, page, pagesize, deadline, signal) {
   const r = await api('/v1/search/album', {
+    deadline, signal,
     base: 'https://complexsearch.kugou.com',
     router: 'complexsearch.kugou.com',
     params: { albumhide: 0, iscorrection: 1, keyword, nocollect: 0, page, pagesize, platform: 'AndroidFilter' },
   });
+  if (r.status !== 200 || !r.json?.data) throw new Error('search HTTP ' + r.status);
   const data = (r.json && r.json.data) || {};
   return { lists: data.lists || [], total: Number(data.total || 0) };
 }
@@ -849,8 +864,9 @@ async function searchPlaylists(keyword, page, pagesize) {
   return { lists: data.lists || [], total: Number(data.total || 0) };
 }
 
-async function albumInfo(id) {
+async function albumInfo(id, signal) {
   const r = await api('/kmr/v2/albums', {
+    signal,
     method: 'POST',
     router: 'openapi.kugou.com',
     headers: { 'kg-tid': '255' },
@@ -864,8 +880,9 @@ async function albumInfo(id) {
   return Array.isArray(data) ? data[0] || {} : data;
 }
 
-async function albumSongs(id, page, pagesize) {
+async function albumSongs(id, page, pagesize, signal) {
   const r = await api('/v1/album_audio/lite', {
+    signal,
     method: 'POST',
     router: 'openapi.kugou.com',
     headers: { 'kg-tid': '255' },
@@ -1610,7 +1627,7 @@ function mainAppAllows(priv) {
 // 酷狗概念版（appid=3116）会对部分老曲目返回 old_hide=1 / privilege=5，
 // 但主版客户端（appid=1005）与老 tracker（appid=1000）仍可正常播放。
 // 这里用主版 appid=1005 批量复核被概念版误拦的曲目。
-async function fetchMainAppPrivileges(items) {
+async function fetchMainAppPrivileges(items, signal) {
   const result = new Map();
   const list = (items || []).filter((it) => it && it.hash);
   if (!list.length) return result;
@@ -1625,8 +1642,10 @@ async function fetchMainAppPrivileges(items) {
       page_id: 0,
       type: 'audio',
     }));
+    if (signal?.aborted) throw signal.reason;
     try {
       const res = await fetch('https://gateway.kugou.com/v2/get_res_privilege/lite', {
+        signal,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1654,7 +1673,10 @@ async function fetchMainAppPrivileges(items) {
         const h = String((item && item.hash) || '').toLowerCase();
         if (h) result.set(h, item);
       }
-    } catch (e) { /* 复核失败时保持原状态，不影响列表加载 */ }
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason;
+      // A failed recheck leaves the prior availability unchanged.
+    }
   }
   return result;
 }
@@ -1750,8 +1772,9 @@ async function recheckMainAppAvailability(tracks) {
   }
 }
 
-async function fetchKugouPrivilege(hash, albumId) {
+async function fetchKugouPrivilege(hash, albumId, signal) {
   const r = await api('/v1/get_res_privilege', {
+    signal,
     method: 'POST',
     router: 'media.store.kugou.com',
     data: {
@@ -1775,10 +1798,11 @@ async function fetchKugouPrivilege(hash, albumId) {
       vip: isVip() ? 1 : 0,
     },
   });
+  if (r.status === 429) throw new Error('quality HTTP 429');
   const data = (r.json && r.json.data) || [];
   let priv = Array.isArray(data) ? (data[0] || null) : data;
   if (privilegeBlocked(priv)) {
-    const mainMap = await fetchMainAppPrivileges([{ hash, albumId }]);
+    const mainMap = await fetchMainAppPrivileges([{ hash, albumId }], signal);
     const main = mainMap.get(String(hash || '').toLowerCase());
     if (mainAppAllows(main)) {
       priv = main;
@@ -2806,13 +2830,13 @@ export async function browse({ page }) {
   return await home();
 }
 
-export async function search({ query, kind, offset }) {
+export async function search({ query, kind, offset, matching = false, deadline, signal }) {
   const q = String(query || '').trim();
   const off = Number(offset || 0);
   const page = Math.floor(off / PAGE) + 1;
   if (!q) return { tracks: [], more: false };
   if (kind === 'albums') {
-    const r = await searchAlbums(q, page, PAGE);
+    const r = await searchAlbums(q, page, PAGE, deadline, signal);
     const albums = r.lists.map(toAlbum).filter((a) => a.id && a.name);
     return { albums, more: off + albums.length < r.total || albums.length >= PAGE };
   }
@@ -2826,12 +2850,12 @@ export async function search({ query, kind, offset }) {
     const playlists = r.lists.map(toPlaylist).filter((p) => p.id && p.name);
     return { playlists, more: off + playlists.length < r.total || playlists.length >= PAGE };
   }
-  const r = await searchSongs(q, page, PAGE);
+  const r = await searchSongs(q, page, PAGE, deadline, signal);
   const tracks = toTracks(r.lists);
-  if (tracks.some((t) => t && t.unavailable)) {
+  if (!matching && tracks.some((t) => t && t.unavailable)) {
     await recheckMainAppAvailability(tracks);
   }
-  return { tracks, more: off + tracks.length < r.total || tracks.length >= PAGE };
+  return { tracks, nextOffset: page * PAGE, more: r.total ? page * PAGE < r.total : r.lists.length >= PAGE };
 }
 
 export async function suggest({ query }) {
@@ -2864,11 +2888,11 @@ export async function hotSearches() {
   return out.slice(0, 30);
 }
 
-export async function album({ id }) {
+export async function album({ id, signal }) {
   // 专辑曲目接口一页最多 50 首，多了直接报 invalid param；先并行拿详情与第 1 页，再并行补余下页。
   const [info, first] = await Promise.all([
-    albumInfo(id),
-    albumSongs(id, 1, 50),
+    albumInfo(id, signal),
+    albumSongs(id, 1, 50, signal),
   ]);
   const tracks = first.songs.slice();
   let total = first.total || 0;
@@ -2876,13 +2900,13 @@ export async function album({ id }) {
     const maxPage = Math.min(10, Math.ceil(total / 50));
     const pages = [];
     for (let page = 2; page <= maxPage; page++) pages.push(page);
-    const rest = await Promise.all(pages.map((p) => albumSongs(id, p, 50)));
+    const rest = await Promise.all(pages.map((p) => albumSongs(id, p, 50, signal)));
     for (const part of rest) {
       total = part.total || total;
       if (part.songs.length) tracks.push(...part.songs);
     }
   }
-  if (tracks.some((t) => t && t.unavailable)) {
+  if (!signal && tracks.some((t) => t && t.unavailable)) {
     await recheckMainAppAvailability(tracks);
   }
   const a = toAlbum(info);
@@ -3171,17 +3195,19 @@ function resolveRequestedQuality(quality) {
   return Object.prototype.hasOwnProperty.call(QUALITY_CHAIN, v) ? v : 'hires';
 }
 
-export async function qualities({ id }) {
+export async function qualities({ id, signal, matching = false }) {
   const t = parseId(id);
   if (!t.hash) return [];
   const fallbackAll = () => KUGOU_AUDIO_TIERS.map((tier) => ({ id: tier, available: true }));
   let priv = null;
   try {
-    priv = await fetchKugouPrivilege(t.hash, t.albumId);
+    priv = await fetchKugouPrivilege(t.hash, t.albumId, signal);
   } catch (e) {
+    if (matching) throw e;
     return fallbackAll();
   }
   const goods = (priv && Array.isArray(priv.relate_goods)) ? priv.relate_goods : [];
+  if (!goods.length && matching) throw new Error('missing quality data');
   if (!goods.length) return fallbackAll();
 
   const found = {};
@@ -3210,7 +3236,10 @@ export async function qualities({ id }) {
       reason: noCopyright ? T('暂无版权') : (needsVip && !isVip() ? 'VIP' : ''),
     };
   }
-  if (!Object.keys(found).length) return fallbackAll();
+  if (!Object.keys(found).length) {
+    if (matching) throw new Error('missing supported tiers');
+    return fallbackAll();
+  }
 
   const out = [];
   for (const tier of KUGOU_AUDIO_TIERS) {

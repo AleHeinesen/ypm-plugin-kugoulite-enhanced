@@ -1730,3 +1730,51 @@ test('migration commits the merged aliases in one replacement when supported', a
   assert.equal(host.storage.get('neteaseFallback'), null);
   assert.deepEqual(Object.keys(host.storage.get('externalTracks')).sort(), ['abc', 'def']);
 });
+
+test('matching search skips batch privilege calls and preserves short durations and groups', async () => {
+  setupHost();
+  const saved = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, options) => {
+      calls.push(options);
+      return { status: 200, text: async () => JSON.stringify({ status: 1, data: { total: 70, lists: [
+        { FileHash: 'a'.repeat(32), SongName: 'Intro', SingerName: 'AC/DC', timelen: 6500, Privilege: 5, track_no: 4, disc_no: 2 },
+        { FileHash: 'b'.repeat(32), SongName: 'Outro', Duration: 6 },
+      ] } }) };
+    };
+    const mod = await import('../index.js?catalog=' + Date.now());
+    const res = await mod.search({ query: 'Intro', matching: true, deadline: Date.now() + 1000 });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].signal);
+    assert.equal(res.nextOffset, 30);
+    assert.deepEqual(res.tracks.map(t => t.duration), [6500, 6000]);
+    const t = res.tracks[0];
+    assert.deepEqual([t.trackNo, t.disc, t.artists.map(a => a.name)], [4, 2, ['AC/DC']]);
+    await assert.rejects(mod.search({ query: 'Intro', matching: true, deadline: Date.now() - 1 }));
+    assert.equal(calls.length, 1);
+  } finally { globalThis.fetch = saved; }
+});
+
+test('matching rejects missing and processed-only tiers and cancels the privilege recheck', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const params = { id: 'deadbeef000000000000000000000001:123:456:200', matching: true };
+  try {
+    const mod = await import('../index.js');
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    await assert.rejects(mod.qualities(params));
+    const reply = (data) => ({ status: 200, text: async () => JSON.stringify({ status: 1, data: [data] }) });
+    const controller = new AbortController();
+    let followUp;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/v2/')) followUp = opts.signal;
+      return reply({ privilege: 5 });
+    };
+    await assert.rejects(mod.qualities({ ...params, signal: controller.signal }));
+    controller.abort();
+    assert.equal(followUp?.aborted, true);
+    globalThis.fetch = async () => reply({ relate_goods: [{ quality: 'viper_tape', privilege: 0 }] });
+    await assert.rejects(mod.qualities(params));
+  } finally { globalThis.fetch = original; }
+});

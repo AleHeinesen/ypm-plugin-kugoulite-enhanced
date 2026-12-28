@@ -81,14 +81,13 @@ try {
 }
 
 // ── 3. 导出函数的名单 ────────────────────────────────────────
-// 宿主只认 lib/music/source.dart 里那些 op；多导出的函数不会被调用，
-// 但如果拼错了名字，界面上那个功能就是静默失效，所以这里对一遍。
+// Keep this list aligned with the operations in mygo/internal/plugin/source.go.
 const KNOWN = new Set([
   'signIn', 'signOut', 'account', 'profile',
   'home', 'browse', 'search', 'suggest', 'hotSearches',
   'library', 'liked', 'isLiked', 'like', 'savedAlbums', 'saveAlbum', 'followArtist', 'recent', 'played',
   'album', 'artist', 'artistSongs', 'playlists', 'playlist', 'savePlaylist', 'createPlaylist', 'renamePlaylist', 'updatePlaylist', 'updatePlaylistCover',
-  'deletePlaylist', 'addToPlaylist', 'removeFromPlaylist', 'movePlaylistTrack',
+  'clearCache', 'reorderPlaylists', 'deletePlaylist', 'addToPlaylist', 'removeFromPlaylist', 'movePlaylistTrack',
   'stream', 'qualities', 'lyrics', 'chorus', 'similar', 'station', 'dislike',
   'comments', 'commentReplies', 'albumComments', 'albumCommentReplies', 'postComment', 'likeComment', 'trackStats', 'trackMenu', 'menuAction',
 ]);
