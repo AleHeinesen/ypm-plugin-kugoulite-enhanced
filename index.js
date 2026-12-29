@@ -575,13 +575,19 @@ function trackArtists(raw) {
     if (!n) return;
     if (out.some((a) => a.name === n)) return;
     const aid = String(id === undefined || id === null ? '' : id);
-    out.push({ id: aid && aid !== '0' ? aid : n, name: n, imageUrl: imgOriginal(image), images: imgSet(image) });
+    // A numeric stage name must not be interpreted as a catalog ID.
+    const ref = aid && aid !== '0' ? aid : (/^\d+$|^name:/.test(n) ? 'name:' + n : n);
+    out.push({ id: ref, name: n, imageUrl: imgOriginal(image), images: imgSet(image) });
   };
   for (const a of raw.authors || []) add(a.author_id, a.author_name, a.sizable_avatar);
   if (!out.length) for (const a of raw.singerinfo || []) add(a.id || a.singerid, a.name || a.singername, a.avatar);
-  if (!out.length) for (const a of raw.Singers || []) add(a.id, a.name, a.img);
   if (!out.length) {
-    const names = String(pick(raw, 'author_name', 'SingerName', 'singername') || '');
+    const singers = raw.Singers || raw.singers;
+    if (Array.isArray(singers)) for (const a of singers) add(a.id, a.name, a.img);
+  }
+  if (!out.length && raw.singer && Number(raw.singerid) > 0) add(raw.singerid, raw.singer);
+  if (!out.length) {
+    const names = String(pick(raw, 'author_name', 'SingerName', 'singername', 'singer') || raw.base?.author_name || '');
     for (const n of names.split(/[、,，]|\s+[\/&]\s+|\s+feat\.?\s+/i)) add('', n);
   }
   return out;
@@ -673,12 +679,12 @@ function toTrack(raw) {
   let artists = trackArtists(raw);
   if (artists.length) {
     name = stripArtistPrefixFromTitle(name, artists);
-  } else {
-    // 少数老条目连歌手都给不出来，只剩「歌手 - 歌名」这一串。拆开当歌手用，
-    // 总比界面上一条歌手都没有好。
+  } else if (name === String(raw.name || raw.filename || '').trim() &&
+             !raw.songname && !raw.SongName && !raw.audio_name && !raw.ori_audio_name && !base.audio_name) {
+    // Only legacy combined display names imply a credit before the dash.
     const cut = name.indexOf(' - ');
     if (cut > 0) {
-      artists = [{ id: '', name: name.slice(0, cut).trim(), imageUrl: '' }];
+      artists = trackArtists({ author_name: name.slice(0, cut) });
       name = name.slice(cut + 3).trim();
     }
   }
@@ -746,15 +752,7 @@ function kugouIntroText(raw) {
 
 function toAlbum(raw) {
   const cover = pick(raw, 'sizable_cover', 'cover', 'img', 'Image', 'album_cover') || pick(raw.album_info || {}, 'cover');
-  const artists = [];
-  for (const a of raw.authors || []) {
-    artists.push({ id: String(a.author_id || a.author_name), name: String(a.author_name || ''), imageUrl: imgOriginal(a.sizable_avatar), images: imgSet(a.sizable_avatar) });
-  }
-  // 搜索回来的专辑里 singerid 恒为 "0"，这时用名字当 id，点进歌手页会走名字搜索。
-  if (!artists.length && raw.singer) {
-    const sid = String(raw.singerid || '');
-    artists.push({ id: sid && sid !== '0' ? sid : String(raw.singer), name: String(raw.singer) });
-  }
+  const artists = trackArtists(raw);
   const id = pick(raw, 'album_id', 'AlbumID', 'albumid', 'id');
   const rawType = String(pick(raw, 'type', 'album_type') || '').toLowerCase();
   const kind = rawType.includes('单曲') || rawType.includes('single') ? 'single'
@@ -921,7 +919,11 @@ async function artistSongsPage(id, page, pagesize, sort) {
       area_code: 'all',
     },
   });
-  const data = (r.json && r.json.data) || [];
+  if (r.status !== 200 || !r.json || Number(r.json.status) === 0 || Number(r.json.error_code) > 0) {
+    if ([20028, 20029].includes(Number(r.json?.error_code))) throw fail(T('请先登录酷狗账号'), 'signIn');
+    throw new Error('artistSongs HTTP ' + r.status);
+  }
+  const data = r.json.data || [];
   const list = Array.isArray(data) ? data : data.list || data.info || [];
   const songs = toTracks(list);
   // 这个接口的条目里没有歌手 id，只有名字；按当前歌手页补一句，免得点歌手又走搜索。
@@ -2916,27 +2918,37 @@ export async function album({ id, signal }) {
 }
 
 async function resolveAuthorId(id) {
-  let authorId = String(id || '');
-  if (!/^\d+$/.test(authorId)) {
-    // 从歌名、歌手名拆出来的歌手只有名字没有 id，用搜索补一个。
-    const r = await searchArtists(authorId, 1, 5);
-    const hit = (r.lists || []).find((x) => String(x.AuthorName || '') === authorId) || (r.lists || [])[0];
-    if (!hit) throw fail(T('找不到这个歌手'), 'unavailable');
-    authorId = String(hit.AuthorId);
+  const ref = String(id || '').trim();
+  if (/^[1-9]\d*$/.test(ref)) return ref;
+  const name = ref.replace(/^name:/, '').trim();
+  if (!name) throw fail(T('找不到这个歌手'), 'unavailable');
+  const result = await searchArtists(name, 1, 10);
+  const ids = new Set();
+  for (const item of result.lists) {
+    const a = toArtist(item);
+    if (a.name.trim().toLowerCase() === name.toLowerCase() && /^[1-9]\d*$/.test(a.id)) ids.add(a.id);
   }
-  return authorId;
+  if (ids.size !== 1) throw fail(T('找不到这个歌手'), 'unavailable');
+  return [...ids][0];
 }
 
 export async function artist({ id }) {
   const authorId = await resolveAuthorId(id);
   const [info, songs, albums] = await Promise.all([
     artistInfo(authorId),
-    artistSongsPage(authorId, 1, 50, 'hot'),
+    artistSongsPage(authorId, 1, 50, 'hot').catch(() => null),
     loadAllArtistAlbums(authorId).catch(() => []),
   ]);
   const base = toArtist(info);
   base.id = authorId;
-  return { artist: base, tracks: songs.songs, albums, related: [] };
+  // Some public artist pages expose a discography but no ranked songs.
+  // Keep the page usable and only show catalog hits with this exact ID.
+  let tracks = songs?.songs || [];
+  if (!songs && base.name) {
+    const result = await searchSongs(base.name, 1, PAGE).catch(() => null);
+    tracks = toTracks(result?.lists).filter((song) => song.artists.some((a) => a.id === authorId));
+  }
+  return { artist: base, tracks, albums, related: [] };
 }
 
 export async function artistSongs({ id, sort = 'hot', offset = 0, limit = 50 }) {
