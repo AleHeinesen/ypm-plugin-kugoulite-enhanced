@@ -1219,8 +1219,45 @@ async function listTracksRaw(gid, begin, pagesize) {
     },
   });
   const data = (r.json && r.json.data) || {};
-  const raw = data.songs || [];
-  return { raw, count: Number(data.count || 0) };
+  const raw = Array.isArray(data.songs) ? data.songs : [];
+  const count = Number(data.count || 0);
+  const missing = !okRes(r) || (!Array.isArray(data.songs) && Number(data.count) !== 0) ||
+    (!begin && !raw.length && count > 0);
+  return { raw, count, missing };
+}
+
+// An unsuccessful public-list response is not an empty playlist. Read a
+// fresh owner snapshot and require all native file IDs before using it for
+// membership, delete prechecks or post-write confirmation.
+async function ownerFiles(gid, expected = 0) {
+  const a = auth();
+  const listid = listIdOf(gid);
+  const unavailable = () => fail(T('这个歌单打不开'), 'unavailable');
+  if (!a.token || !listid || !String(gid).startsWith('collection_3_' + a.userid + '_')) throw unavailable();
+  const files = new Map();
+  let total;
+  for (let page = 1; page <= 20; page++) {
+    const r = await api('/v4/get_list_all_file_v3', {
+      method: 'POST', router: CLOUD_ROUTER,
+      data: { listid, userid: Number(a.userid), type: 0, page, pagesize: TRACK_PAGE,
+        area_code: 1, allplatform: 1, show_cover: 1, token: a.token },
+    });
+    const data = r.json && r.json.data;
+    if (!okRes(r) || !data || data.count == null ||
+        (!Array.isArray(data.info) && !(data.info == null && data.count === 0)) ||
+        a.userid !== auth().userid || a.token !== auth().token) throw unavailable();
+    const count = Number(data.count);
+    if (!Number.isSafeInteger(count) || count < expected || (page > 1 && count !== total)) throw unavailable();
+    total = count;
+    for (const row of data.info || []) {
+      const id = Number(row?.fileid);
+      if (!Number.isSafeInteger(id) || id <= 0 || files.has(id) || !row.hash) throw unavailable();
+      files.set(id, { ...row, name: String(row.name || '').replace(/\.[a-z0-9]{2,5}$/i, '') });
+    }
+    if (files.size === total) return [...files.values()];
+    if (!data.info?.length || files.size > total) break;
+  }
+  throw unavailable();
 }
 
 async function loadListTracks(gid, limit) {
@@ -1237,6 +1274,10 @@ async function loadListTracks(gid, limit) {
     : null;
 
   const firstBatch = await Promise.all(begins.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
+  if (firstBatch.some(page => page.missing)) {
+    const files = await ownerFiles(gid, firstBatch[0].count);
+    return { tracks: await tracksFromListPage(gid, files), total: files.length, recovered: true };
+  }
   const allRaw = [];
   let count = 0;
   for (const page of firstBatch) {
@@ -1253,6 +1294,10 @@ async function loadListTracks(gid, limit) {
     if (more.length) {
       const rest = await Promise.all(more.map((b) => listTracksRaw(gid, b, TRACK_PAGE)));
       for (const page of rest) {
+        if (page.missing) {
+          const files = await ownerFiles(gid, count);
+          return { tracks: await tracksFromListPage(gid, files), total: files.length, recovered: true };
+        }
         if (page.count) count = page.count;
         if (page.raw.length) allRaw.push(...page.raw);
       }
@@ -3023,7 +3068,12 @@ export async function playlist({ id }) {
   ]);
   const a = toPlaylist(Object.assign({}, info, { global_collection_id: pid }));
   a.tracks = songs.tracks;
-  a.trackCount = songs.total || a.trackCount;
+  a.trackCount = songs.recovered ? songs.total : songs.total || a.trackCount;
+  if (!songs.recovered && !a.tracks.length && a.trackCount > 0) {
+    const files = await ownerFiles(pid, a.trackCount);
+    a.tracks = await tracksFromListPage(pid, files);
+    a.trackCount = files.length;
+  }
   if (!a.imageUrl) {
     const fallbackCover = firstTrackCover(songs.tracks);
     if (fallbackCover) {
@@ -3967,7 +4017,8 @@ export async function removeFromPlaylist({ id, trackIds }) {
   if (!want.size) return;
   // 删歌要酷狗那边的 fileid，按 hash 在歌单里找。
   // 无版权占位条目的 hash 来自云歌单接口（旧列表里是空的），要从 cloudListMeta 对照。
-  const files = await listFilesByGid(String(id));
+  let files = await listFilesByGid(String(id));
+  if (!files.length && isOwnCloudList(id)) files = await ownerFiles(id);
   const meta = files.some((s) => !s.hash && s.fileid) ? await cloudListMeta(String(id)).catch(() => null) : null;
   const rows = [];
   for (const s of files) {

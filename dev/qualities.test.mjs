@@ -1778,3 +1778,38 @@ test('matching rejects missing and processed-only tiers and cancels the privileg
     await assert.rejects(mod.qualities(params));
   } finally { globalThis.fetch = original; }
 });
+
+test('a missing public page cannot confirm deletion or hide rows in an owned list', async (t) => {
+  setupHost({ token: 'test', userid: '10001' });
+  const mod = await import('../index.js?empty-list');
+  const id = 'collection_3_10001_73_0';
+  const hash = 'b'.repeat(32);
+  let count = 1, deleted = 0, readable = true;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname;
+    const reply = (data, status = 1) => ({ status: 200, text: async () => JSON.stringify({status,data}) });
+    if (path === '/v3/get_list_info') return reply([{name:'Scratch',count}]);
+    if (path.endsWith('/get_other_list_file_nofilt')) return reply(null, 0);
+    if (path === '/v4/get_list_all_file_v3') {
+      if (!readable) return reply(null, 0);
+      const row = {fileid:313, name:'Test - Cue.mp3', hash, timelen:44000, cover:'https://example.com/a.jpg'};
+      return reply({count,info:count?[row]:null});
+    }
+    if (path === '/v4/delete_songs') {
+      assert.deepEqual(JSON.parse(init.body).data,[{fileid:313}]);
+      count=0;
+      deleted++;
+      return reply({});
+    }
+    return reply({});
+  });
+  const page=await mod.playlist({id});
+  assert.equal(page.tracks.length,1);
+  assert.equal(page.tracks[0].name,'Cue');
+  await mod.removeFromPlaylist({id,trackIds:[page.tracks[0].id]});
+  assert.equal(deleted,1);
+  assert.equal((await mod.playlist({id})).tracks.length,0);
+  readable=false;
+  await assert.rejects(mod.playlist({id}));
+  await assert.rejects(mod.playlist({id:'collection_3_10002_73_0'}));
+});
