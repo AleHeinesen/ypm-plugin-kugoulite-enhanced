@@ -3455,17 +3455,47 @@ function mapKugouComment(c, defaultContext) {
   return out;
 }
 
+function commentNumber(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return undefined;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function commentQuery(t) {
+  return '&extdata=' + encodeURIComponent(t.hash) + (t.audioId > 0 ? '&mixsongid=' + t.audioId : '');
+}
+
+function commentTotal(j) {
+  return commentNumber(j?.combine_count) ?? commentNumber(j?.count);
+}
+
+async function commentResponse(code, extraQuery, useHot, page, size) {
+  const baseParams = 'code=' + code + '&p=' + page + '&pagesize=' + size + '&ver=10' + extraQuery;
+  const url = useHot
+    ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
+    : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
+  const j = await httpJson(url);
+  if (!j || (j.status != null && Number(j.status) !== 1) || Number(j.err_code || 0) ||
+      (!Array.isArray(j.list) && commentTotal(j) === undefined)) throw new Error('Invalid comment response');
+  return j;
+}
+
+// Share concurrent previews without retaining comment text or account data.
+const pendingTotals = new Map();
+function latestTotal(extra) {
+  if (!pendingTotals.has(extra)) {
+    pendingTotals.set(extra, commentResponse(KUGOU_COMMENT_CODE, extra, false, 1, 1)
+      .then(commentTotal).catch(() => undefined).finally(() => pendingTotals.delete(extra)));
+  }
+  return pendingTotals.get(extra);
+}
+
 async function fetchKugouComments(code, extraQuery, defaultCtxFallback, { sort, offset, cursor }) {
   const off = Math.max(0, Math.floor(Number(offset || 0)));
   const rawCursor = String(cursor || '').trim();
   const hot = String(sort || 'hot') !== 'new';
   const fetchPage = async (useHot, page) => {
-    const baseParams = 'code=' + code + '&p=' + page + '&pagesize=' + COMMENT_PAGE_SIZE + '&ver=10' + extraQuery;
-    const url = useHot
-      ? 'http://m.comment.service.kugou.com/r/v1/rank/topliked?' + baseParams
-      : 'http://m.comment.service.kugou.com/index.php?r=commentsv2/getCommentWithLike&' + baseParams;
-    const j = await httpJson(url);
-    if (!j || typeof j !== 'object') return { items: [], rawLen: 0, total: 0 };
+    const j = await commentResponse(code, extraQuery, useHot, page, COMMENT_PAGE_SIZE);
     const defaultCtx = String(j.childrenid || defaultCtxFallback || '');
     const raw = Array.isArray(j.list) ? j.list : [];
     const items = [];
@@ -3473,7 +3503,7 @@ async function fetchKugouComments(code, extraQuery, defaultCtxFallback, { sort, 
       const mapped = mapKugouComment(c, defaultCtx);
       if (mapped) items.push(mapped);
     }
-    const total = Math.max(0, Number(j.combine_count || j.count || 0) || 0);
+    const total = commentTotal(j);
     return { items, rawLen: raw.length, total };
   };
 
@@ -3494,25 +3524,31 @@ async function fetchKugouComments(code, extraQuery, defaultCtxFallback, { sort, 
   }
 
   const page = parseKugouPage(rawCursor, off);
-  const hotRes = await fetchPage(true, page);
+  const hotRes = await fetchPage(true, page).catch(() => ({ items: [], rawLen: 0 }));
   const hasMoreHot = hotRes.rawLen > 0 && (hotRes.total > 0 ? off + hotRes.rawLen < hotRes.total : hotRes.rawLen >= COMMENT_PAGE_SIZE);
   // If topliked still has more pages, keep paginating topliked.
   if (hasMoreHot) {
-    return { comments: hotRes.items, total: hotRes.total, more: true, cursor: 'p' + (page + 1), sorts: ['hot', 'new'] };
+    // The host retains the first page's total across pagination.
+    let total = hotRes.total;
+    if (code === KUGOU_COMMENT_CODE) total = page === 1 ? await latestTotal(extraQuery) : undefined;
+    return { comments: hotRes.items, total, more: true, cursor: 'p' + (page + 1), sorts: ['hot', 'new'] };
   }
 
   // Kugou's topliked endpoint only returns comments above a like threshold and
   // can return empty (or finish early) even when the track has comments.
   // Once topliked is exhausted, append from getCommentWithLike so hot & latest
   // totals stay consistent and never falsely show "no comments".
-  const fbRes = await fetchPage(false, 1);
+  const fbRes = await fetchPage(false, 1).catch((err) => {
+    if (!hotRes.items.length) throw err;
+    return { items: [], rawLen: 0 };
+  });
   const seen = new Set(hotRes.items.map((c) => c.id));
   const extra = fbRes.items.filter((c) => c.id && !seen.has(c.id));
   if (hotRes.items.length === 0 && page === 1 && extra.length > 1) {
     extra.sort((a, b) => (b.likes - a.likes) || (b.time - a.time));
   }
   const combined = [...hotRes.items, ...extra];
-  const total = Math.max(hotRes.total, fbRes.total, combined.length);
+  const total = code === KUGOU_COMMENT_CODE ? fbRes.total : Math.max(hotRes.total || 0, fbRes.total || 0, combined.length);
   const more = fbRes.rawLen > 0 && (fbRes.total > COMMENT_PAGE_SIZE || fbRes.rawLen >= COMMENT_PAGE_SIZE);
   return {
     comments: combined,
@@ -3552,7 +3588,7 @@ async function fetchKugouCommentReplies(code, childrenid, tid, mixsongid, { offs
 export async function comments({ id, sort, offset, cursor }) {
   const t = parseId(id);
   if (!t.hash) return { comments: [], total: 0, more: false, cursor: '', sorts: ['hot', 'new'] };
-  const extra = '&extdata=' + encodeURIComponent(t.hash) + (t.audioId > 0 ? '&mixsongid=' + t.audioId : '');
+  const extra = commentQuery(t);
   return fetchKugouComments(KUGOU_COMMENT_CODE, extra, '', { sort, offset, cursor });
 }
 
@@ -3583,10 +3619,15 @@ export async function trackStats({ id }) {
     t.audioId > 0
       ? api('/count/v1/audio/mget_collect', { params: { mixsongids: String(t.audioId) } }).catch(() => null)
       : Promise.resolve(null),
-    api('/index.php', {
-      router: 'sum.comment.service.kugou.com',
-      params: { r: 'comments/getcommentsnum', code: KUGOU_COMMENT_CODE, hash: t.hash },
-    }).catch(() => null),
+    latestTotal(commentQuery(t)).then(async (total) => {
+      if (total !== undefined) return total;
+      const result = await api('/index.php', {
+        router: 'sum.comment.service.kugou.com',
+        params: { r: 'comments/getcommentsnum', code: KUGOU_COMMENT_CODE, hash: t.hash },
+      }).catch(() => null);
+      const j = result?.json;
+      return commentNumber(j?.[t.hash] ?? j?.[t.hash.toLowerCase()] ?? j?.[t.hash.toUpperCase()]);
+    }),
   ];
   const [collectRes, cmtRes] = await Promise.all(tasks);
   let likes = 0;
@@ -3594,16 +3635,7 @@ export async function trackStats({ id }) {
   if (Array.isArray(list) && list[0]) {
     likes = Math.max(0, Number(list[0].count || 0) || 0);
   }
-  let cmtCount = 0;
-  const cmtJson = cmtRes && cmtRes.json;
-  if (cmtJson && typeof cmtJson === 'object') {
-    const lo = t.hash.toLowerCase();
-    const hi = t.hash.toUpperCase();
-    const v = cmtJson[t.hash] !== undefined ? cmtJson[t.hash]
-      : (cmtJson[lo] !== undefined ? cmtJson[lo] : cmtJson[hi]);
-    cmtCount = Math.max(0, Number(v || 0) || 0);
-  }
-  return { likes, comments: cmtCount };
+  return { likes, comments: cmtRes };
 }
 
 export async function chorus({ id }) {

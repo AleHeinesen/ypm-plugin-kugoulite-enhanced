@@ -588,7 +588,7 @@ test('comments() parses hot/new Kugou comments with replyCount/previews, comment
     assert.equal(pl.tracks[0].id, hash + '|193060224|945333454|208');
 
     const hot = await mod.comments({ id: pl.tracks[0].id, sort: 'hot', offset: 0 });
-    assert.equal(hot.total, 714706);
+    assert.equal(hot.total, 279528);
     assert.equal(hot.comments[0].likes, 122576);
     assert.equal(hot.comments[0].replyCount, 2198);
     assert.equal(hot.comments[0].context, '20505418');
@@ -604,7 +604,7 @@ test('comments() parses hot/new Kugou comments with replyCount/previews, comment
     assert.equal(latest.comments[0].replyTo.user.name, '原评');
 
     const stats = await mod.trackStats({ id: pl.tracks[0].id });
-    assert.deepEqual(stats, { likes: 53458, comments: 714706 });
+    assert.deepEqual(stats, { likes: 53458, comments: 279528 });
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -1812,4 +1812,61 @@ test('a missing public page cannot confirm deletion or hide rows in an owned lis
   readable=false;
   await assert.rejects(mod.playlist({id}));
   await assert.rejects(mod.playlist({id:'collection_3_10002_73_0'}));
+});
+
+test('track stats use the native latest total including zero, never a hot subset', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const id = '5e24d6f39954760386d3e0331c3c235a|0|204522080|43';
+  let count = 0, legacy = 0, previews = 0;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      let body = {};
+      if (u.includes('getCommentWithLike')) {
+        assert.match(u, /mixsongid=204522080/);
+        if (u.includes('pagesize=1&')) previews++;
+        body = { status: 1, count, list: [] };
+      }
+      if (u.includes('getcommentsnum')) legacy++;
+      return { status: 200, text: async () => JSON.stringify(body) };
+    };
+    const mod = await import('../index.js?nativeStats=' + Date.now());
+    for (count of [0, 2, 6]) assert.equal((await mod.trackStats({ id })).comments, count);
+    assert.equal(previews, 3);
+    assert.equal(legacy, 0);
+    count = null;
+    assert.equal((await mod.comments({ id, sort: 'new' })).total, undefined);
+    assert.equal((await mod.trackStats({ id })).comments, undefined);
+    assert.equal(legacy, 1);
+    globalThis.fetch = async () => ({ status: 200, text: async () => '{"status":0,"count":0}' });
+    await assert.rejects(mod.comments({ id, sort: 'new' }));
+  } finally { globalThis.fetch = original; }
+});
+
+test('concurrent previews share one request and later hot pages do not repeat it', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const id = '5e24d6f39954760386d3e0331c3c235a|0|204522080|43';
+  let previews = 0;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('getCommentWithLike')) previews++;
+      const body = u.includes('topliked')
+        ? { count: 40, list: [{ id: '1', content: 'hot' }] }
+        : { count: 365, list: [] };
+      return { status: 200, text: async () => JSON.stringify(body) };
+    };
+    const mod = await import('../index.js?parallelStats=' + Date.now());
+    const stats = await Promise.all([mod.trackStats({ id }), mod.trackStats({ id })]);
+    assert.deepEqual(stats.map(s => s.comments), [365, 365]);
+    assert.equal(previews, 1);
+    const first = await mod.comments({ id, sort: 'hot' });
+    assert.equal(first.total, 365);
+    assert.equal(first.cursor, 'p2');
+    const next = await mod.comments({ id, sort: 'hot', cursor: first.cursor, offset: 1 });
+    assert.equal(next.total, undefined);
+    assert.equal(previews, 2);
+  } finally { globalThis.fetch = original; }
 });
