@@ -1870,3 +1870,106 @@ test('concurrent previews share one request and later hot pages do not repeat it
     assert.equal(previews, 2);
   } finally { globalThis.fetch = original; }
 });
+
+test('Kugou comment contexts isolate tracks, albums, previews and floor replies', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const id = '0415b4592ec18157c0819dd5bd7c23c1|98180286|647807340|117';
+  const foreign = { id: 'bad', content: 'other resource', special_child_id: '77' };
+  let child = '301516482';
+  try {
+    globalThis.fetch = async () => ({
+      status: 200,
+      text: async () => JSON.stringify({
+        status: 1, childrenid: child, count: 2, maxPage: 1,
+        list: [foreign, { id: 'ok', content: 'same thread', special_child_id: child,
+          replys: [foreign, { id: 'reply', content: 'implicit context' }] }],
+      }),
+    });
+    const mod = await import('../index.js?contexts=' + Date.now());
+    for (const sort of ['hot', 'new']) {
+      const page = await mod.comments({ id, sort });
+      assert.deepEqual(page.comments.map(c => c.id), ['ok']);
+      assert.equal(page.comments[0].context, child);
+      assert.deepEqual(page.comments[0].replies.map(c => c.id), ['reply']);
+    }
+    const floor = await mod.commentReplies({ id, commentId: 'ok', context: child });
+    assert.deepEqual(floor.comments.map(c => c.id), ['ok']);
+    child = '98180286';
+    const album = await mod.albumComments({ id: child, sort: 'new' });
+    assert.deepEqual(album.comments.map(c => c.id), ['ok']);
+    await assert.rejects(mod.albumComments({ id: '88', sort: 'new' }));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('Kugou uses the native page limit even when the total includes floor replies', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const id = '0415b4592ec18157c0819dd5bd7c23c1|98180286|647807340|117';
+  try {
+    globalThis.fetch = async url => ({
+      status: 200,
+      text: async () => JSON.stringify({
+        status: 1, count: 19, combine_count: 27, maxPage: 1,
+        list: String(url).includes('topliked') ? [] : Array.from({ length: 19 }, (_, i) => ({ id: String(i + 1), content: 'ok' })),
+      }),
+    });
+    const mod = await import('../index.js?maxPage=' + Date.now());
+    for (const sort of ['new', 'hot']) {
+      const page = await mod.comments({ id, sort });
+      assert.equal(page.comments.length, 19);
+      assert.equal(page.total, 27);
+      assert.equal(page.more, false);
+      assert.equal(page.cursor, '');
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('a failed Kugou floor request cannot masquerade as zero replies', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({
+      status: 200, text: async () => JSON.stringify({ status: 0, err_code: 20028 }),
+    });
+    const mod = await import('../index.js?floorError=' + Date.now());
+    await assert.rejects(mod.albumCommentReplies({ id: '42', commentId: '7' }), { code: 'failed' });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('legacy Kugou replies resolve the thread, and hot cannot append another thread', async () => {
+  setupHost();
+  const original = globalThis.fetch;
+  const id = '0415b4592ec18157c0819dd5bd7c23c1|98180286|647807340|117';
+  const requests = [];
+  try {
+    globalThis.fetch = async raw => {
+      const url = new URL(raw);
+      requests.push(url);
+      const hot = url.pathname.includes('topliked');
+      return {
+        status: 200,
+        text: async () => JSON.stringify({
+          status: 1, count: 1, childrenid: hot ? 77 : 301516482,
+          list: [{ id: hot ? '1' : '2', content: 'test' }],
+        }),
+      };
+    };
+    const mod = await import('../index.js?legacyThread=' + Date.now());
+    const result = await mod.commentReplies({ id, commentId: '33' });
+    assert.equal(requests.at(-1).searchParams.get('childrenid'), '301516482');
+    assert.equal(requests.at(-1).searchParams.get('mixsongid'), '647807340');
+    assert.equal(result.comments[0].context, '301516482');
+    const hot = await mod.comments({ id, sort: 'hot' });
+    assert.deepEqual(hot.comments.map(c => c.id), ['1']);
+    assert.equal(hot.more, false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
