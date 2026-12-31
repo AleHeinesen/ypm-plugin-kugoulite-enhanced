@@ -2122,7 +2122,7 @@ function b64ToText(b64) {
 }
 
 // LRC → 逐行（含结束时间）。一行里可能有多个时间戳。
-function parseLrc(text) {
+function lrcRows(text) {
   const rows = [];
   const stamp = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
   for (const rawLine of String(text).split(/\r?\n/)) {
@@ -2141,11 +2141,65 @@ function parseLrc(text) {
     const content = line.replace(stamp, '').trim();
     for (const t of times) rows.push({ start: t, text: content });
   }
+  return rows;
+}
+
+// The language table is positional, including pauses. Reject the entire
+// column when the original rows cannot be paired without guessing.
+function languageColumn(text, rows) {
+  const tag = /^\[language:([^\]\r\n]+)\]/im.exec(text);
+  if (!tag || tag[1].length > 256 * 1024) return;
+  try {
+    const { content } = JSON.parse(b64ToText(tag[1]));
+    if (!Array.isArray(content)) return;
+    const columns = content.filter(c => c && c.type === 1);
+    if (columns.length !== 1) return;
+    const data = columns[0].lyricContent;
+    if (!Array.isArray(data) || data.length !== rows.length) return;
+    const values = [];
+    for (const parts of data) {
+      if (!Array.isArray(parts) || parts.some(v => typeof v !== 'string')) return;
+      const value = parts.join('').trim();
+      if (value && !rows[values.length].text) return;
+      values.push(value);
+    }
+    return values;
+  } catch (_) { return; }
+}
+
+function parseLrc(text, translation) {
+  const rows = lrcRows(text);
+  const column = languageColumn(text, rows);
+  if (column) rows.forEach((row, i) => { if (column[i]) row.translation = column[i]; });
+  const timed = new Map();
+  if (typeof translation === 'string' && translation.length <= 256 * 1024) {
+    for (const row of lrcRows(translation)) {
+      timed.set(row.start, timed.has(row.start) ? '' : row.text);
+    }
+  }
   rows.sort((a, b) => a.start - b.start);
   const lines = [];
-  for (let i = 0; i < rows.length; i++) {
-    const end = i + 1 < rows.length ? rows[i + 1].start : rows[i].start + 4000;
-    lines.push({ start: rows[i].start, end, text: rows[i].text, words: [] });
+  for (let i = 0; i < rows.length;) {
+    const row = rows[i];
+    let j = i + 1;
+    while (j < rows.length && rows[j].start === row.start) j++;
+    if (j === i + 1 && row.text && !row.translation && timed.get(row.start)) {
+      row.translation = timed.get(row.start);
+    }
+    // Avoid treating simultaneous singers or romanization as translations.
+    const other = rows[i + 1];
+    if (!column && j === i + 2 && /[ぁ-ヿ가-힣]|^[a-zA-Z ]{4,}$/.test(row.text) &&
+        /[一-鿿]/.test(other.text) && !/[ぁ-ヿ가-힣]/.test(other.text)) {
+      row.translation = other.text;
+      lines.push(row);
+    } else {
+      for (let k = i; k < j; k++) lines.push(rows[k]);
+    }
+    i = j;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    lines[i].end = i + 1 < lines.length ? lines[i + 1].start : lines[i].start + 4000;
+    lines[i].words = [];
   }
   return lines;
 }
@@ -3330,17 +3384,26 @@ export async function lyrics({ id }) {
     '&duration=' + encodeURIComponent(String(t.seconds || 0)) +
     '&hash=' + encodeURIComponent(t.hash.toUpperCase()),
   );
-  const cand = ((search && search.candidates) || [])[0];
-  if (!cand || !cand.id) return { lrc: '', lines: [] };
-  const dl = await httpJson(
-    'https://lyrics.kugou.com/download?ver=1&client=pc&fmt=lrc&charset=utf8&id=' +
-    encodeURIComponent(cand.id) + '&accesskey=' + encodeURIComponent(cand.accesskey || ''),
-  );
-  if (!dl || !dl.content) return { lrc: '', lines: [] };
-  const text = b64ToText(dl.content);
-  const lines = parseLrc(text);
-  if (!lines.length) return { lrc: '', lines: [] };
-  return { lrc: text, lines };
+  const candidates = Array.isArray(search?.candidates) ? search.candidates : [];
+  const hash = t.hash.toUpperCase();
+  const first = candidates.find(c => c?.id && (!c.hash || String(c.hash).toUpperCase() === hash));
+  if (!first) return { lrc: '', lines: [] };
+  const translated = candidates.find(c => c?.id && String(c.hash || '').toUpperCase() === hash &&
+    (c.has_translate === true || String(c.has_translate) === '1'));
+  for (const cand of translated && translated.id !== first.id ? [translated, first] : [first]) {
+    const dl = await httpJson(
+      'https://lyrics.kugou.com/download?ver=1&client=pc&fmt=lrc&charset=utf8&id=' +
+      encodeURIComponent(cand.id) + '&accesskey=' + encodeURIComponent(cand.accesskey || ''),
+    );
+    if (typeof dl?.content !== 'string' || dl.content.length > 512 * 1024) continue;
+    let lrc;
+    try { lrc = b64ToText(dl.content); } catch (_) { continue; }
+    const lines = parseLrc(lrc, dl.translation);
+    if (!lines.some(l => l.text)) continue;
+    if (cand !== first && !lines.some(l => l.translation)) continue;
+    return { lrc, lines };
+  }
+  return { lrc: '', lines: [] };
 }
 
 const KUGOU_COMMENT_CODE = 'fc4be23b4e972707f36b8a828a93ba8a';
